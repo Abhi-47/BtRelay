@@ -29,13 +29,21 @@ class RelayForegroundService : Service() {
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_NEEDS_MIC = "extra_needs_mic"
+        const val EXTRA_NEEDS_PROJECTION = "extra_needs_projection"
 
-        fun start(context: Context, title: String, text: String, needsMic: Boolean) {
+        fun start(
+            context: Context,
+            title: String,
+            text: String,
+            needsMic: Boolean,
+            needsMediaProjection: Boolean = false
+        ) {
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_NEEDS_MIC, needsMic)
+                putExtra(EXTRA_NEEDS_PROJECTION, needsMediaProjection)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -74,9 +82,11 @@ class RelayForegroundService : Service() {
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "BtRelay Active"
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Streaming audio across connected outputs"
         val needsMic = intent?.getBooleanExtra(EXTRA_NEEDS_MIC, false) ?: false
+        val needsProjection = intent?.getBooleanExtra(EXTRA_NEEDS_PROJECTION, false) ?: false
 
         acquireLocks()
         val notification = buildNotification(title, text)
+        var projectionFgsStarted = false
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
@@ -91,20 +101,48 @@ class RelayForegroundService : Service() {
             if (needsMic && hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
+            if (needsProjection) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
             try {
                 startForeground(NOTIFICATION_ID, notification, type)
+                projectionFgsStarted = needsProjection
             } catch (_: SecurityException) {
-                // Fallback strictly to MEDIA_PLAYBACK so the app never crashes on Android 14+ permission changes.
-                runCatching {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
+                if (needsProjection) {
+                    try {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        )
+                        projectionFgsStarted = true
+                    } catch (_: SecurityException) {
+                        runCatching {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                            )
+                        }
+                    }
+                } else {
+                    // Fallback strictly to MEDIA_PLAYBACK so the app never crashes on Android 14+ permission changes.
+                    runCatching {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        )
+                    }
                 }
             }
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+
+        if (needsProjection) {
+            (application as? BtRelayApp)?.controller?.onForegroundServiceReady(projectionFgsStarted)
         }
 
         return START_STICKY

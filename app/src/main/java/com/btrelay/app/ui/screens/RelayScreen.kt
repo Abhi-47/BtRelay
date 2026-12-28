@@ -273,6 +273,31 @@ fun RelayScreen(
                 }
             }
 
+            InputSource.PHONE_AUDIO -> {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                    border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Share This Phone's Audio (No TV Needed)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = AccentCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Captures playing media, browser, VLC, and game audio directly from this phone and relays it to all connected Wi-Fi receivers. " +
+                                "Local BtRelay playback is bypassed automatically so your phone's paired Bluetooth headset does not double-play. " +
+                                "Note: DRM-protected apps (e.g., Netflix) may output silence per Android policy.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                }
+            }
+
             InputSource.BT_A2DP_SINK -> {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -290,7 +315,7 @@ fun RelayScreen(
                         Text(
                             text = "a2dp.sink = ${state.capabilities.a2dpSinkProp} • class_of_device = ${state.capabilities.classOfDeviceProp}. " +
                                 "Tap 'Make Visible to TV' below before pairing on your TV/projector. " +
-                                "If the TV filters out phones, enable A2DP Sink + Loudspeaker CoD (36,4,20) in System tab and reboot.",
+                                "To show as Headphones (not a car/phone), enable A2DP Sink + Headphones CoD (36,4,24) in System tab, reboot, then forget & re-pair.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted
                         )

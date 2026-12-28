@@ -3,12 +3,18 @@ package com.btrelay.app.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.btrelay.app.model.AudioInputDeviceInfo
@@ -37,7 +43,8 @@ class AudioRelayEngine(
     private val context: Context,
     private val onStats: (AudioStats) -> Unit,
     private val onClientsChanged: (List<WifiReceiverClient>) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onProjectionStopped: () -> Unit = {}
 ) {
     /**
      * Thread-safe client record so stats/packet updates never overwrite concurrent mute toggles
@@ -90,6 +97,9 @@ class AudioRelayEngine(
     @Volatile private var txSocket: DatagramSocket? = null
     @Volatile private var multicastTxSocket: MulticastSocket? = null
     @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var activeMediaProjection: MediaProjection? = null
+    @Volatile private var projectionCallback: MediaProjection.Callback? = null
+    @Volatile private var bypassLocalOutputForSource: Boolean = false
 
     @Volatile var localOutputEnabled: Boolean = true
     @Volatile var wifiBroadcastEnabled: Boolean = true
@@ -136,10 +146,13 @@ class AudioRelayEngine(
         udpInputPort: Int,
         latencyPreset: LatencyPreset,
         selectedAudioInputId: Int?,
-        a2dpSinkBound: Boolean
+        a2dpSinkBound: Boolean,
+        mediaProjection: MediaProjection? = null
     ) {
         stop()
         isRunning = true
+        bypassLocalOutputForSource = (inputSource == InputSource.PHONE_AUDIO)
+        activeMediaProjection = mediaProjection
         packetsIn.set(0)
         packetsOut.set(0)
         bytesInWindow.set(0)
@@ -181,7 +194,7 @@ class AudioRelayEngine(
                 return@launch
             }
 
-            if (!localPlayer.start(AudioProtocol.SAMPLE_RATE, latencyPreset)) {
+            if (!bypassLocalOutputForSource && !localPlayer.start(AudioProtocol.SAMPLE_RATE, latencyPreset)) {
                 onError("Unable to initialize local audio playback (AudioTrack).")
             }
 
@@ -192,6 +205,17 @@ class AudioRelayEngine(
             captureJob = scope.launch {
                 when (inputSource) {
                     InputSource.WIFI_UDP -> runUdpInputLoop(udpInputPort)
+                    InputSource.PHONE_AUDIO -> {
+                        val proj = activeMediaProjection
+                        if (proj == null) {
+                            val msg = "Screen/audio capture permission is required to share phone audio."
+                            statusMessage = msg
+                            onError(msg)
+                            onProjectionStopped()
+                        } else {
+                            runPlaybackCaptureLoop(proj, latencyPreset)
+                        }
+                    }
                     InputSource.USB_OR_MIC -> runAudioRecordLoop(selectedAudioInputId, latencyPreset, preferBtA2dp = false)
                     InputSource.BT_A2DP_SINK -> {
                         val btA2dpDev = findBtA2dpInputDevice()
@@ -276,6 +300,18 @@ class AudioRelayEngine(
             }
         } catch (_: Exception) {}
         audioRecord = null
+
+        val proj = activeMediaProjection
+        val cb = projectionCallback
+        activeMediaProjection = null
+        projectionCallback = null
+        if (proj != null) {
+            if (cb != null) {
+                runCatching { proj.unregisterCallback(cb) }
+            }
+            runCatching { proj.stop() }
+        }
+        bypassLocalOutputForSource = false
 
         localPlayer.stop()
         latestLeftLevel = 0f
@@ -470,6 +506,132 @@ class AudioRelayEngine(
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private suspend fun runPlaybackCaptureLoop(
+        projection: MediaProjection,
+        latencyPreset: LatencyPreset
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val msg = "Sharing phone audio requires Android 10 (API 29) or newer."
+            statusMessage = msg
+            onError(msg)
+            onProjectionStopped()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            val msg = "Microphone / audio permission is required for internal phone audio capture."
+            statusMessage = msg
+            onError(msg)
+            onProjectionStopped()
+            return
+        }
+
+        // Android 14+ requires registering a MediaProjection.Callback before capturing.
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (isRunning && activeMediaProjection === projection) {
+                    onError("Phone audio capture stopped by system.")
+                    onProjectionStopped()
+                }
+            }
+        }
+        projectionCallback = callback
+        runCatching {
+            projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+        }.onFailure {
+            val msg = "Failed to register audio capture callback: ${it.message}"
+            statusMessage = msg
+            onError(msg)
+            onProjectionStopped()
+            return
+        }
+
+        val sampleRate = AudioProtocol.SAMPLE_RATE
+        val minSize = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minSize <= 0) {
+            val msg = "Device does not support 48 kHz stereo internal audio capture."
+            statusMessage = msg
+            onError(msg)
+            onProjectionStopped()
+            return
+        }
+
+        val bufSize = (minSize * latencyPreset.bufferMultiplier)
+            .coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
+
+        val record = try {
+            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .excludeUid(Process.myUid())
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufSize)
+                .setAudioPlaybackCaptureConfig(captureConfig)
+                .build()
+        } catch (e: Exception) {
+            val msg = "Could not start internal phone audio capture: ${e.message}"
+            statusMessage = msg
+            onError(msg)
+            onProjectionStopped()
+            return
+        }
+
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            val msg = "Internal phone audio capture failed to initialize."
+            statusMessage = msg
+            onError(msg)
+            onProjectionStopped()
+            return
+        }
+
+        audioRecord = record
+        statusMessage = "Sharing phone audio to Wi-Fi receivers (play media to stream)"
+        record.startRecording()
+
+        val readBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+        try {
+            while (isRunning) {
+                val read = record.read(readBuf, 0, readBuf.size)
+                if (read > 0) {
+                    val aligned = read - (read % 4)
+                    if (aligned > 0) {
+                        packetsIn.incrementAndGet()
+                        bytesInWindow.addAndGet(aligned.toLong())
+                        processAndFanOut(readBuf, aligned, sampleRate)
+                    }
+                } else if (read == 0) {
+                    delay(5)
+                } else {
+                    delay(10)
+                }
+            }
+        } finally {
+            try {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    record.stop()
+                }
+                record.release()
+            } catch (_: Exception) {
+            }
+            if (audioRecord === record) audioRecord = null
+        }
+    }
+
     private suspend fun runTestToneLoop() {
         statusMessage = "Streaming 440/554 Hz stereo test chime"
         val pcm = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
@@ -498,7 +660,7 @@ class AudioRelayEngine(
         latestLeftLevel = (latestLeftLevel * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
         latestRightLevel = (latestRightLevel * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
 
-        if (localOutputEnabled) {
+        if (localOutputEnabled && !bypassLocalOutputForSource) {
             localPlayer.write(pcm, 0, length, sampleRate)
         }
 

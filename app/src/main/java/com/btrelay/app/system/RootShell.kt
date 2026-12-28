@@ -44,8 +44,8 @@ object RootShell {
         return "setprop bluetooth.profile.a2dp.sink.enabled true && " +
             "setprop bluetooth.profile.avrcp.controller.enabled true && " +
             "setprop bluetooth.profile.avrcp.target.enabled true && " +
-            "setprop bluetooth.device.class_of_device 36,4,20 && " +
-            "echo 'A2DP Sink + Loudspeaker Class of Device (36,4,20) updated. Toggle Bluetooth OFF/ON (or reboot) to reload stack.'"
+            "setprop bluetooth.device.class_of_device 36,4,24 && " +
+            "echo 'A2DP Sink + Headphones Class of Device (36,4,24) updated. Toggle Bluetooth OFF/ON (or reboot), then forget & re-pair on the TV/other device to refresh the icon.'"
     }
 
     fun buildEnableAuracastCommand(): String {

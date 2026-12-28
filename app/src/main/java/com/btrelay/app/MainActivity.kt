@@ -1,6 +1,8 @@
 package com.btrelay.app
 
 import android.Manifest
+import android.content.Context
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -35,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,8 +75,26 @@ private data class NavTab(val label: String, val icon: ImageVector)
 @Composable
 private fun BtRelayRoot(controller: RelayController) {
     val state by controller.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        controller.onMediaProjectionPermissionResult(result.resultCode, result.data)
+    }
+
+    LaunchedEffect(controller) {
+        controller.projectionRequests.collect {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            if (mpm != null) {
+                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            } else {
+                controller.onMediaProjectionPermissionResult(0, null)
+            }
+        }
+    }
 
     val requiredPermissions = remember {
         buildList {

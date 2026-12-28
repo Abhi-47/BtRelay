@@ -183,7 +183,7 @@ fun SystemScreen(
                 Button(
                     onClick = {
                         pendingAction = PendingRootAction(
-                            title = "Enable A2DP Sink + TV Speaker CoD (36,4,20)",
+                            title = "Enable A2DP Sink + Headphones CoD (36,4,24)",
                             command = RootShell.buildEnableA2dpSinkCommand()
                         )
                     },
@@ -192,7 +192,7 @@ fun SystemScreen(
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated, contentColor = AccentCyan)
                 ) {
-                    Text("Enable A2DP Sink + Loudspeaker CoD (Root)")
+                    Text("Enable A2DP Sink + Headphones CoD (Root)")
                 }
 
                 Button(

@@ -1,6 +1,11 @@
 package com.btrelay.app
 
+import android.app.Activity
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import com.btrelay.app.audio.AudioProtocol
 import com.btrelay.app.audio.AudioRelayEngine
 import com.btrelay.app.audio.NetworkUtils
@@ -16,8 +21,11 @@ import com.btrelay.app.system.SystemCapabilityInspector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -28,6 +36,12 @@ class RelayController(private val app: Application) {
 
     private val _state = MutableStateFlow(RelayUiState())
     val state: StateFlow<RelayUiState> = _state.asStateFlow()
+
+    private val _projectionRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val projectionRequests: SharedFlow<Unit> = _projectionRequests.asSharedFlow()
+
+    @Volatile private var pendingProjectionResult: Pair<Int, Intent>? = null
+    @Volatile private var waitingForProjectionFgs: Boolean = false
 
     private val bluetoothHub = BluetoothHub(
         context = app,
@@ -68,6 +82,9 @@ class RelayController(private val app: Application) {
         },
         onError = { err ->
             _state.update { it.copy(lastError = err) }
+        },
+        onProjectionStopped = {
+            stopAll()
         }
     )
 
@@ -83,6 +100,9 @@ class RelayController(private val app: Application) {
         },
         onError = { err ->
             _state.update { it.copy(lastError = err) }
+        },
+        onProjectionStopped = {
+            stopAll()
         }
     )
 
@@ -192,6 +212,19 @@ class RelayController(private val app: Application) {
 
     fun startHostRelay() {
         val current = _state.value
+        if (current.selectedInput == InputSource.PHONE_AUDIO) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                _state.update { it.copy(lastError = "Sharing phone audio requires Android 10 or newer.") }
+                return
+            }
+            // Stop any previous relay before prompting for a fresh single-use MediaProjection token.
+            relayEngine.stop()
+            wifiReceiver.disconnect()
+            _state.update { it.copy(mode = RelayMode.IDLE, receiverConnectedHost = null, lastError = null) }
+            _projectionRequests.tryEmit(Unit)
+            return
+        }
+
         wifiReceiver.disconnect()
         relayEngine.localOutputEnabled = current.localOutputEnabled
         relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
@@ -217,7 +250,72 @@ class RelayController(private val app: Application) {
             context = app,
             title = "BtRelay Host Active",
             text = "Relaying ${current.selectedInput.shortLabel} to local BT & Wi-Fi receivers",
-            needsMic = current.selectedInput.requiresMicPermission
+            needsMic = current.selectedInput.requiresMicPermission,
+            needsMediaProjection = false
+        )
+    }
+
+    fun onMediaProjectionPermissionResult(resultCode: Int, data: Intent?) {
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            pendingProjectionResult = null
+            waitingForProjectionFgs = false
+            _state.update { it.copy(mode = RelayMode.IDLE, infoBanner = "Phone audio sharing cancelled.") }
+            return
+        }
+        pendingProjectionResult = resultCode to data
+        waitingForProjectionFgs = true
+        _state.update {
+            it.copy(
+                mode = RelayMode.HOST_RELAYING,
+                receiverConnectedHost = null,
+                lastError = null
+            )
+        }
+        // Android 14+ requires starting the FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION service
+        // BEFORE calling MediaProjectionManager.getMediaProjection().
+        RelayForegroundService.start(
+            context = app,
+            title = "BtRelay Sharing Phone Audio",
+            text = "Relaying this phone's audio to Wi-Fi receivers",
+            needsMic = true,
+            needsMediaProjection = true
+        )
+    }
+
+    fun onForegroundServiceReady(hasMediaProjection: Boolean) {
+        if (!waitingForProjectionFgs) return
+        waitingForProjectionFgs = false
+        val token = pendingProjectionResult
+        pendingProjectionResult = null
+
+        if (!hasMediaProjection || token == null) {
+            _state.update { it.copy(lastError = "Unable to start MediaProjection foreground service.") }
+            stopAll()
+            return
+        }
+
+        val mpm = app.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        val projection = runCatching { mpm?.getMediaProjection(token.first, token.second) }.getOrNull()
+        if (projection == null) {
+            _state.update { it.copy(lastError = "Failed to obtain MediaProjection for phone audio capture.") }
+            stopAll()
+            return
+        }
+
+        val current = _state.value
+        relayEngine.localOutputEnabled = current.localOutputEnabled
+        relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
+        relayEngine.multicastEnabled = current.multicastEnabled
+        relayEngine.gain = current.gainPercent
+        relayEngine.isMuted = current.isMuted
+
+        relayEngine.start(
+            inputSource = InputSource.PHONE_AUDIO,
+            udpInputPort = current.udpInputPort,
+            latencyPreset = current.latencyPreset,
+            selectedAudioInputId = current.selectedAudioInputId,
+            a2dpSinkBound = bluetoothHub.isSinkProxyBound(),
+            mediaProjection = projection
         )
     }
 
@@ -255,6 +353,8 @@ class RelayController(private val app: Application) {
     }
 
     fun stopAll(fromService: Boolean = false) {
+        pendingProjectionResult = null
+        waitingForProjectionFgs = false
         relayEngine.stop()
         wifiReceiver.disconnect()
         _state.update {

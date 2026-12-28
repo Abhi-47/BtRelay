@@ -3,7 +3,7 @@
 Enables the AOSP Bluetooth profile flags needed for **E GATE Atom 4X → Rooted Motorola Edge 50 Pro → Multiple Bluetooth devices** and prepares privileged permission XML for `com.btrelay.app`.
 
 ## What It Enables (`system.prop`)
-- `bluetooth.device.class_of_device=36,4,20` — advertises as Audio/Video Loudspeaker so TVs/projectors don't filter out the phone during pairing
+- `bluetooth.device.class_of_device=36,4,24` — advertises as Audio/Video Headphones (`0x240418`) so TVs/projectors/phones display it as Headphones instead of a phone or car
 - `bluetooth.profile.a2dp.sink.enabled=true` — receive stereo Bluetooth audio from the Atom 4X projector
 - `bluetooth.profile.avrcp.controller.enabled=true` — AVRCP media control from the sink side
 - `bluetooth.profile.avrcp.target.enabled=true` — keeps AVRCP target control active
@@ -33,7 +33,8 @@ Needed only if you want BtRelay to call hidden `BluetoothA2dp.connect()` / `Blue
 
 ## Pairing With E GATE Atom 4X
 1. On Edge 50 Pro: make sure Bluetooth is **ON**, then tap **Make Phone Visible to TV (5 min)** inside **BtRelay → Devices** (or keep *Settings → Connected devices → Pair new device* open).
-2. Confirm in **Magisk Action** (or **BtRelay → System**) that `class_of_device` is `36,4,20` and `A2DP Sink Proxy` is `Bound`.
+2. Confirm in **Magisk Action** (or **BtRelay → System**) that `class_of_device` is `36,4,24` and `A2DP Sink Proxy` is `Bound`.
+3. If the phone was paired previously, **Unpair / Forget** it on the TV/projector/other phone first so the cached icon clears, then pair again.
 3. On E GATE Atom 4X: open *Settings → Remotes & Accessories / Bluetooth* → pair with **Motorola Edge 50 Pro**.
 4. If the phone still does not appear on the projector after toggling BT OFF/ON, check `Action` output for `0000110b` / `A2dpSink` — some stock ROMs ignore simultaneous A2DP Source + Sink unless `bluetooth.profile.a2dp.source.enabled=false` is tested temporarily.
 5. If the Atom 4X connects as **Media Audio** into the phone:

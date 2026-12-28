@@ -4,12 +4,20 @@ enum class InputSource(
     val label: String,
     val shortLabel: String,
     val description: String,
-    val requiresMicPermission: Boolean = false
+    val requiresMicPermission: Boolean = false,
+    val requiresMediaProjection: Boolean = false
 ) {
     WIFI_UDP(
         label = "TV over Wi-Fi (UDP)",
         shortLabel = "Wi-Fi",
         description = "Receive 48 kHz stereo PCM from TV, PC, or sender script on UDP port 5004"
+    ),
+    PHONE_AUDIO(
+        label = "Phone Audio (Internal)",
+        shortLabel = "Phone",
+        description = "Share this phone's playing audio (YouTube, music, games) to Wi-Fi receivers without a TV",
+        requiresMicPermission = true,
+        requiresMediaProjection = true
     ),
     USB_OR_MIC(
         label = "USB Audio / Line-In / Mic",
