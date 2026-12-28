@@ -51,8 +51,10 @@ object RootShell {
         "svc bluetooth disable >/dev/null 2>&1 || true; sleep 2; svc bluetooth enable >/dev/null 2>&1 || true; "
 
     /**
-     * Switches phone into TV Sink Mode (receives Bluetooth audio as Headphones 36,4,24).
-     * Disables a2dp.source to avoid Qualcomm btaudio_offload_aidl deadlocks with a2dp.sink.
+     * Switches phone into pure-headphones TV Sink Mode (receives Bluetooth audio as Headphones 36,4,24).
+     * Disables source/phone server profiles (a2dp.source, avrcp.target, hfp.ag, pbap, map, pan, opp, bap)
+     * so remote devices see only A2DP Sink + AVRCP Controller (avoids offload deadlocks, contacts prompt,
+     * and immediate disconnects on remote phones/TVs).
      */
     fun buildEnableTvSinkOnlyCommand(): String {
         return RESETPROP_SETUP +
@@ -60,40 +62,76 @@ object RootShell {
             "\$RP -n bluetooth.profile.a2dp.sink.enabled true; " +
             "\$RP -n bluetooth.profile.avrcp.controller.enabled true; " +
             "\$RP -n bluetooth.profile.a2dp.source.enabled false; " +
-            "\$RP -n bluetooth.profile.avrcp.target.enabled true; " +
+            "\$RP -n bluetooth.profile.avrcp.target.enabled false; " +
+            "\$RP -n bluetooth.profile.hfp.ag.enabled false; " +
+            "\$RP -n bluetooth.profile.pbap.server.enabled false; " +
+            "\$RP -n bluetooth.profile.map.server.enabled false; " +
+            "\$RP -n bluetooth.profile.pan.nap.enabled false; " +
+            "\$RP -n bluetooth.profile.pan.panu.enabled false; " +
+            "\$RP -n bluetooth.profile.opp.enabled false; " +
+            "\$RP -n bluetooth.profile.bap.broadcast.source.enabled false; " +
+            "\$RP -n bluetooth.profile.bap.broadcast.assist.enabled false; " +
+            "\$RP -n bluetooth.profile.bap.unicast.client.enabled false; " +
             "\$RP -n bluetooth.device.class_of_device 36,4,24; " +
             "else " +
             "setprop bluetooth.profile.a2dp.sink.enabled true; " +
             "setprop bluetooth.profile.avrcp.controller.enabled true; " +
             "setprop bluetooth.profile.a2dp.source.enabled false; " +
+            "setprop bluetooth.profile.avrcp.target.enabled false; " +
+            "setprop bluetooth.profile.hfp.ag.enabled false; " +
+            "setprop bluetooth.profile.pbap.server.enabled false; " +
+            "setprop bluetooth.profile.map.server.enabled false; " +
+            "setprop bluetooth.profile.pan.nap.enabled false; " +
+            "setprop bluetooth.profile.pan.panu.enabled false; " +
+            "setprop bluetooth.profile.opp.enabled false; " +
+            "setprop bluetooth.profile.bap.broadcast.source.enabled false; " +
+            "setprop bluetooth.profile.bap.broadcast.assist.enabled false; " +
+            "setprop bluetooth.profile.bap.unicast.client.enabled false; " +
             "setprop bluetooth.device.class_of_device 36,4,24; " +
             "fi; " +
             RESTART_BT +
-            "echo \"TV Sink Mode active: a2dp.sink=\$(getprop bluetooth.profile.a2dp.sink.enabled), a2dp.source=\$(getprop bluetooth.profile.a2dp.source.enabled), CoD=\$(getprop bluetooth.device.class_of_device)\""
+            "echo \"Pure Headphones TV Sink Mode active: a2dp.sink=\$(getprop bluetooth.profile.a2dp.sink.enabled), a2dp.source=\$(getprop bluetooth.profile.a2dp.source.enabled), hfp.ag=\$(getprop bluetooth.profile.hfp.ag.enabled), pbap=\$(getprop bluetooth.profile.pbap.server.enabled), CoD=\$(getprop bluetooth.device.class_of_device)\""
     }
 
     /**
-     * Restores normal smartphone Bluetooth defaults so regular headphones and video playback
-     * work smoothly without A2DP offload stalls.
+     * Restores normal smartphone Bluetooth defaults so regular headphones, calls, and video
+     * playback work smoothly without A2DP offload stalls.
      */
     fun buildRestoreNormalBtModeCommand(): String {
         return RESETPROP_SETUP +
             "if [ -n \"\$RP\" ]; then " +
             "\$RP -n bluetooth.profile.a2dp.sink.enabled false; " +
             "\$RP -n bluetooth.profile.avrcp.controller.enabled false; " +
-            "\$RP -n bluetooth.profile.bap.broadcast.source.enabled false; " +
-            "\$RP -n bluetooth.profile.bap.broadcast.assist.enabled false; " +
             "\$RP -n bluetooth.profile.a2dp.source.enabled true; " +
             "\$RP -n bluetooth.profile.avrcp.target.enabled true; " +
+            "\$RP -n bluetooth.profile.hfp.ag.enabled true; " +
+            "\$RP -n bluetooth.profile.pbap.server.enabled true; " +
+            "\$RP -n bluetooth.profile.map.server.enabled true; " +
+            "\$RP -n bluetooth.profile.pan.nap.enabled true; " +
+            "\$RP -n bluetooth.profile.pan.panu.enabled true; " +
+            "\$RP -n bluetooth.profile.opp.enabled true; " +
+            "\$RP -n bluetooth.profile.bap.broadcast.source.enabled false; " +
+            "\$RP -n bluetooth.profile.bap.broadcast.assist.enabled false; " +
+            "\$RP -n bluetooth.profile.bap.unicast.client.enabled true; " +
             "\$RP -n bluetooth.device.class_of_device 90,2,12; " +
             "else " +
             "setprop bluetooth.profile.a2dp.sink.enabled false; " +
             "setprop bluetooth.profile.avrcp.controller.enabled false; " +
             "setprop bluetooth.profile.a2dp.source.enabled true; " +
+            "setprop bluetooth.profile.avrcp.target.enabled true; " +
+            "setprop bluetooth.profile.hfp.ag.enabled true; " +
+            "setprop bluetooth.profile.pbap.server.enabled true; " +
+            "setprop bluetooth.profile.map.server.enabled true; " +
+            "setprop bluetooth.profile.pan.nap.enabled true; " +
+            "setprop bluetooth.profile.pan.panu.enabled true; " +
+            "setprop bluetooth.profile.opp.enabled true; " +
+            "setprop bluetooth.profile.bap.broadcast.source.enabled false; " +
+            "setprop bluetooth.profile.bap.broadcast.assist.enabled false; " +
+            "setprop bluetooth.profile.bap.unicast.client.enabled true; " +
             "setprop bluetooth.device.class_of_device 90,2,12; " +
             "fi; " +
             RESTART_BT +
-            "echo \"Normal Phone Mode restored: a2dp.sink=\$(getprop bluetooth.profile.a2dp.sink.enabled), a2dp.source=\$(getprop bluetooth.profile.a2dp.source.enabled), CoD=\$(getprop bluetooth.device.class_of_device)\""
+            "echo \"Normal Phone Mode restored: a2dp.sink=\$(getprop bluetooth.profile.a2dp.sink.enabled), a2dp.source=\$(getprop bluetooth.profile.a2dp.source.enabled), hfp.ag=\$(getprop bluetooth.profile.hfp.ag.enabled), CoD=\$(getprop bluetooth.device.class_of_device)\""
     }
 
     fun buildEnableA2dpSinkCommand(): String {

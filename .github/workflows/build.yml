@@ -59,6 +59,12 @@ jobs:
                           zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
                           zf.writestr(zi, raw, compress_type=zipfile.ZIP_DEFLATED)
                   if include_apk:
+                      for d in ("system/", "system/priv-app/", "system/priv-app/BtRelay/"):
+                          if d not in zf.namelist():
+                              di = zipfile.ZipInfo(d)
+                              di.create_system = 3
+                              di.external_attr = (0o040755 << 16) | 0x10
+                              zf.writestr(di, b"")
                       apk_bytes = open("dist/BtRelay.apk", "rb").read()
                       zi = zipfile.ZipInfo("system/priv-app/BtRelay/BtRelay.apk")
                       zi.create_system = 3

@@ -1,6 +1,6 @@
 id=btrelay_edge50pro
 name=BtRelay Bluetooth Enabler (Edge 50 Pro)
-version=v1.0.5
-versionCode=6
+version=v1.0.6
+versionCode=7
 author=BtRelay
 description=Installs BtRelay privileged permission XML (and optional priv-app APK) safely without forcing conflicting A2DP Sink flags at boot. Toggle TV Sink / Normal Phone mode on demand inside BtRelay -> System.
