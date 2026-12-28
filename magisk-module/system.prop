@@ -1,16 +1,9 @@
-# Standard AOSP Bluetooth profile flags for Motorola Edge 50 Pro (rooted)
-# Allows receiving TV/projector Bluetooth audio (A2DP Sink) and LE Audio/Auracast broadcasting.
-
-# Advertise as Audio/Video Headphones (Service=0x24 Rendering+Audio, Major=0x04 A/V, Minor=0x18 Headphones)
-# so TVs, projectors, and phones show this device as Headphones instead of a phone or car.
-bluetooth.device.class_of_device=36,4,24
-
-# Receive audio from E GATE Atom 4X projector over Classic Bluetooth
-bluetooth.profile.a2dp.sink.enabled=true
-bluetooth.profile.avrcp.controller.enabled=true
-bluetooth.profile.avrcp.target.enabled=true
-
-# Enable LE Audio / Auracast multi-device broadcast stack
-bluetooth.profile.bap.broadcast.source.enabled=true
-bluetooth.profile.bap.broadcast.assist.enabled=true
-bluetooth.profile.bap.unicast.client.enabled=true
+# Safe defaults for BtRelay Magisk / KernelSU module.
+#
+# NOTE: On Qualcomm/Oplus Android 14-17 ROMs with A2DP offload enabled, forcing
+# bluetooth.profile.a2dp.sink.enabled=true + avrcp.controller.enabled=true alongside
+# a2dp.source=true on boot can deadlock btaudio_offload_aidl (CTRL_ACK_UNKNOWN /
+# AudioFlinger write timeouts) and freeze video playback on normal Bluetooth headphones.
+#
+# Keep stock Bluetooth defaults at boot so headphones always work normally, and use
+# BtRelay -> System -> "TV Sink Mode" / "Normal Phone Mode" to toggle A2DP Sink on demand.

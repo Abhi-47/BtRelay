@@ -1,16 +1,16 @@
-# BtRelay Magisk / KernelSU Module — Motorola Edge 50 Pro
+# BtRelay Magisk / KernelSU Module
 
-Enables the AOSP Bluetooth profile flags needed for **E GATE Atom 4X → Rooted Motorola Edge 50 Pro → Multiple Bluetooth devices** and prepares privileged permission XML for `com.btrelay.app`.
+Prepares `privapp-permissions-btrelay.xml` (and optional `priv-app` APK install) for `com.btrelay.app` **safely**, leaving Bluetooth profile flags at stock defaults on boot so normal Bluetooth headphone video playback never stalls under Qualcomm A2DP offload.
 
-## What It Enables (`system.prop`)
-- `bluetooth.device.class_of_device=36,4,24` — advertises as Audio/Video Headphones (`0x240418`) so TVs/projectors/phones display it as Headphones instead of a phone or car
-- `bluetooth.profile.a2dp.sink.enabled=true` — receive stereo Bluetooth audio from the Atom 4X projector
-- `bluetooth.profile.avrcp.controller.enabled=true` — AVRCP media control from the sink side
-- `bluetooth.profile.avrcp.target.enabled=true` — keeps AVRCP target control active
-- `bluetooth.profile.bap.broadcast.source.enabled=true` — LE Audio / **Auracast** broadcast source (supported by Snapdragon 7 Gen 3)
-- `bluetooth.profile.bap.broadcast.assist.enabled=true` — Auracast Broadcast Assistant (BASS)
-- `bluetooth.profile.bap.unicast.client.enabled=true` — LE Audio unicast client
-- `system/etc/permissions/privapp-permissions-btrelay.xml` — allowlists `BLUETOOTH_PRIVILEGED` when `BtRelay.apk` is installed as a priv-app
+## Why Stock Defaults at Boot? (`v1.0.5`)
+On Qualcomm/Oplus Android 14–17 devices with `A2dpOffloadEnabled=true`, forcing `bluetooth.profile.a2dp.sink.enabled=true` + `avrcp.controller.enabled=true` alongside `a2dp.source=true` (or forcing `bap.broadcast.*=true`) at boot can deadlock `btaudio_offload_aidl` (`CTRL_ACK_UNKNOWN` / `AudioFlinger` write timeouts), freezing video playback when normal headphones connect.
+
+Instead, toggle modes on demand inside **BtRelay → System**:
+- **TV Sink Mode (Receive BT from TV):** sets `a2dp.sink=true`, `avrcp.controller=true`, `a2dp.source=false`, `class_of_device=36,4,24` (Headphones), and restarts Bluetooth.
+- **Normal Phone Mode (Restore Stock BT):** restores `a2dp.sink=false`, `avrcp.controller=false`, `bap.broadcast.*=false`, `a2dp.source=true`, `class_of_device=90,2,12`, and restarts Bluetooth.
+- **Dual Mode (Experimental):** enables both `a2dp.sink=true` and `a2dp.source=true` (may freeze video playback on Qualcomm offload ROMs).
+
+> **Note:** To grant `BLUETOOTH_PRIVILEGED`, flash `BtRelay-Edge50Pro-Magisk-WithAPK.zip` and uninstall any separate `/data/app` copy of `BtRelay.apk` so the `/system/priv-app/BtRelay/BtRelay.apk` install takes effect. Check **Magisk Action** to confirm `BLUETOOTH_PRIVILEGED: GRANTED (priv-app)`.
 
 ## Flash Options
 

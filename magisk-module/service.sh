@@ -8,26 +8,11 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 5
 
-# Re-apply Headphones CoD via resetprop if vendor init overwrote system.prop during boot.
-COD_BEFORE="$(getprop bluetooth.device.class_of_device)"
-if [ "$COD_BEFORE" != "36,4,24" ]; then
-    if command -v resetprop >/dev/null 2>&1; then
-        resetprop -n bluetooth.device.class_of_device 36,4,24 2>/dev/null || true
-    elif [ -x /data/adb/magisk/magisk ]; then
-        /data/adb/magisk/magisk resetprop -n bluetooth.device.class_of_device 36,4,24 2>/dev/null || true
-    elif [ -x /data/adb/ksu/bin/resetprop ]; then
-        /data/adb/ksu/bin/resetprop -n bluetooth.device.class_of_device 36,4,24 2>/dev/null || true
-    elif [ -x /data/adb/ap/bin/resetprop ]; then
-        /data/adb/ap/bin/resetprop -n bluetooth.device.class_of_device 36,4,24 2>/dev/null || true
-    fi
-fi
-
 {
-    echo "=== BtRelay Edge 50 Pro Magisk Boot Check ==="
+    echo "=== BtRelay Magisk Boot Check ==="
     date
     echo "Device: $(getprop ro.product.model) ($(getprop ro.product.device)) Android $(getprop ro.build.version.release)"
-    echo "class_of_device (before): $COD_BEFORE"
-    echo "class_of_device (active): $(getprop bluetooth.device.class_of_device)"
+    echo "class_of_device: $(getprop bluetooth.device.class_of_device)"
     echo "a2dp.sink: $(getprop bluetooth.profile.a2dp.sink.enabled)"
     echo "a2dp.source: $(getprop bluetooth.profile.a2dp.source.enabled)"
     echo "avrcp.controller: $(getprop bluetooth.profile.avrcp.controller.enabled)"
@@ -37,8 +22,11 @@ fi
     echo "bap.unicast.client: $(getprop bluetooth.profile.bap.unicast.client.enabled)"
     if pm path com.btrelay.app >/dev/null 2>&1; then
         echo "BtRelay APK path: $(pm path com.btrelay.app)"
-        echo "BLUETOOTH_PRIVILEGED:"
-        dumpsys package com.btrelay.app | grep -m1 "android.permission.BLUETOOTH_PRIVILEGED" || echo "  (not declared/granted)"
+        if dumpsys package com.btrelay.app | grep -qE "android\.permission\.BLUETOOTH_PRIVILEGED: granted=true"; then
+            echo "BLUETOOTH_PRIVILEGED: GRANTED (priv-app)"
+        else
+            echo "BLUETOOTH_PRIVILEGED: NOT GRANTED (installed as normal app under /data/app; flash WithAPK zip to install as priv-app)"
+        fi
     else
         echo "BtRelay APK: not installed yet"
     fi

@@ -183,8 +183,8 @@ fun SystemScreen(
                 Button(
                     onClick = {
                         pendingAction = PendingRootAction(
-                            title = "Enable A2DP Sink + Headphones CoD (36,4,24)",
-                            command = RootShell.buildEnableA2dpSinkCommand()
+                            title = "Switch to TV Sink Mode (a2dp.sink=true, a2dp.source=false, CoD 36,4,24)",
+                            command = RootShell.buildEnableTvSinkOnlyCommand()
                         )
                     },
                     enabled = caps.hasRoot && !state.isBusyRootCommand,
@@ -192,7 +192,36 @@ fun SystemScreen(
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated, contentColor = AccentCyan)
                 ) {
-                    Text("Enable A2DP Sink + Headphones CoD (Root)")
+                    Text("TV Sink Mode (Receive BT from TV)")
+                }
+
+                Button(
+                    onClick = {
+                        pendingAction = PendingRootAction(
+                            title = "Restore Normal Phone Mode (fixes BT headphone video freeze)",
+                            command = RootShell.buildRestoreNormalBtModeCommand()
+                        )
+                    },
+                    enabled = caps.hasRoot && !state.isBusyRootCommand,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated, contentColor = AccentGreen)
+                ) {
+                    Text("Normal Phone Mode (Restore Stock BT)")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        pendingAction = PendingRootAction(
+                            title = "Dual Sink + Source (experimental — may freeze videos on Qualcomm A2DP offload)",
+                            command = RootShell.buildEnableA2dpSinkCommand()
+                        )
+                    },
+                    enabled = caps.hasRoot && !state.isBusyRootCommand,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Dual Mode: Sink + Source (Experimental)")
                 }
 
                 Button(
