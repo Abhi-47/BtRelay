@@ -66,7 +66,8 @@ data class WifiReceiverClient(
     val port: Int,
     val lastSeenMs: Long,
     val packetsSent: Long = 0L,
-    val muted: Boolean = false
+    val muted: Boolean = false,
+    val viaMulticast: Boolean = false
 )
 
 data class DiscoveredHost(
@@ -96,8 +97,13 @@ data class SystemCapabilities(
     val isLeBroadcastAssistSupported: Boolean = false,
     val a2dpSinkProp: String = "unknown",
     val avrcpControllerProp: String = "unknown",
+    val avrcpTargetProp: String = "unknown",
+    val classOfDeviceProp: String = "unknown",
     val bapBroadcastSourceProp: String = "unknown",
     val bapBroadcastAssistProp: String = "unknown",
+    val localBtName: String = "",
+    val btScanModeLabel: String = "Unknown",
+    val isBtDiscoverable: Boolean = false,
     val canOpenAudioSharingSettings: Boolean = false,
     val canOpenDualAudioSettings: Boolean = false,
     val a2dpSinkProxyBound: Boolean = false,
@@ -128,6 +134,7 @@ data class RelayUiState(
     val availableAudioInputs: List<AudioInputDeviceInfo> = emptyList(),
     val btDevices: List<BtDeviceInfo> = emptyList(),
     val isScanningBt: Boolean = false,
+    val isBtDiscoverable: Boolean = false,
     val wifiClients: List<WifiReceiverClient> = emptyList(),
     val discoveredHosts: List<DiscoveredHost> = emptyList(),
     val receiverTargetIp: String = "",

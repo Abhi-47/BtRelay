@@ -3,6 +3,7 @@ package com.btrelay.app
 import android.app.Application
 import com.btrelay.app.audio.AudioProtocol
 import com.btrelay.app.audio.AudioRelayEngine
+import com.btrelay.app.audio.NetworkUtils
 import com.btrelay.app.audio.WifiAudioReceiver
 import com.btrelay.app.bt.BluetoothHub
 import com.btrelay.app.model.InputSource
@@ -38,6 +39,17 @@ class RelayController(private val app: Application) {
         },
         onSinkProxyChanged = { bound ->
             _state.update { it.copy(capabilities = it.capabilities.copy(a2dpSinkProxyBound = bound)) }
+        },
+        onDiscoverableChanged = { discoverable ->
+            _state.update {
+                it.copy(
+                    isBtDiscoverable = discoverable,
+                    capabilities = it.capabilities.copy(
+                        isBtDiscoverable = discoverable,
+                        btScanModeLabel = if (discoverable) "Discoverable" else if (it.capabilities.isBluetoothEnabled) "Hidden (Connectable)" else "BT Off"
+                    )
+                )
+            }
         },
         onMessage = { msg ->
             _state.update { it.copy(infoBanner = msg) }
@@ -160,7 +172,7 @@ class RelayController(private val app: Application) {
     }
 
     fun setMulticastEnabled(enabled: Boolean) {
-        relayEngine.multicastEnabled = enabled
+        relayEngine.updateMulticastEnabled(enabled)
         _state.update { it.copy(multicastEnabled = enabled) }
     }
 
@@ -210,7 +222,9 @@ class RelayController(private val app: Application) {
     }
 
     fun connectAsReceiver(hostIp: String, streamPort: Int = AudioProtocol.DEFAULT_STREAM_OUT_PORT, controlPort: Int = AudioProtocol.DEFAULT_CONTROL_PORT) {
-        val trimmed = hostIp.trim()
+        val parsed = NetworkUtils.parseHostAndPort(hostIp, streamPort)
+        val trimmed = parsed.host
+        val targetPort = parsed.port
         if (trimmed.isEmpty()) {
             _state.update { it.copy(lastError = "Enter or tap a discovered Host IP first.") }
             return
@@ -218,12 +232,12 @@ class RelayController(private val app: Application) {
         relayEngine.stop()
         wifiReceiver.gain = _state.value.gainPercent
         wifiReceiver.isMuted = _state.value.isMuted
-        wifiReceiver.connect(trimmed, streamPort, controlPort, _state.value.latencyPreset)
+        wifiReceiver.connect(trimmed, targetPort, controlPort, _state.value.latencyPreset)
         _state.update {
             it.copy(
                 mode = RelayMode.RECEIVER_LISTENING,
                 receiverTargetIp = trimmed,
-                receiverTargetPort = streamPort,
+                receiverTargetPort = targetPort,
                 receiverConnectedHost = trimmed,
                 lastError = null
             )
@@ -260,6 +274,7 @@ class RelayController(private val app: Application) {
     fun startBtScan() = bluetoothHub.startScan()
     fun stopBtScan() = bluetoothHub.stopScan()
     fun refreshBtDevices() = bluetoothHub.refreshDevices()
+    fun makeBtDiscoverable(durationSeconds: Int = 300) = bluetoothHub.requestDiscoverable(durationSeconds)
     fun connectBtDevice(address: String) = bluetoothHub.tryConnectAudioDevice(address)
     fun connectBtA2dpSink(address: String) = bluetoothHub.tryConnectA2dpSink(address)
     fun openBluetoothSettings() = bluetoothHub.openBluetoothSettings()

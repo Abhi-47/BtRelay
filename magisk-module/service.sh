@@ -12,8 +12,11 @@ sleep 5
     echo "=== BtRelay Edge 50 Pro Magisk Boot Check ==="
     date
     echo "Device: $(getprop ro.product.model) ($(getprop ro.product.device)) Android $(getprop ro.build.version.release)"
+    echo "class_of_device: $(getprop bluetooth.device.class_of_device)"
     echo "a2dp.sink: $(getprop bluetooth.profile.a2dp.sink.enabled)"
+    echo "a2dp.source: $(getprop bluetooth.profile.a2dp.source.enabled)"
     echo "avrcp.controller: $(getprop bluetooth.profile.avrcp.controller.enabled)"
+    echo "avrcp.target: $(getprop bluetooth.profile.avrcp.target.enabled)"
     echo "bap.broadcast.source: $(getprop bluetooth.profile.bap.broadcast.source.enabled)"
     echo "bap.broadcast.assist: $(getprop bluetooth.profile.bap.broadcast.assist.enabled)"
     echo "bap.unicast.client: $(getprop bluetooth.profile.bap.unicast.client.enabled)"

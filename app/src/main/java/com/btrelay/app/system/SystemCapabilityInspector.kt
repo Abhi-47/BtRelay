@@ -1,5 +1,6 @@
 package com.btrelay.app.system
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
@@ -14,6 +15,7 @@ import java.net.NetworkInterface
 
 class SystemCapabilityInspector(private val context: Context) {
 
+    @SuppressLint("MissingPermission")
     fun inspect(
         adapter: BluetoothAdapter?,
         a2dpSinkProxyBound: Boolean,
@@ -52,6 +54,30 @@ class SystemCapabilityInspector(private val context: Context) {
             BluetoothHub.SAMSUNG_DUAL_AUDIO_CLS
         ).resolveActivity(pm) != null
 
+        val hasConnect = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+
+        val localBtName = if (adapter != null && hasConnect) {
+            runCatching { adapter.name }.getOrNull().orEmpty()
+        } else {
+            ""
+        }
+
+        val scanMode = if (adapter != null && adapter.isEnabled && hasConnect) {
+            runCatching { adapter.scanMode }.getOrDefault(BluetoothAdapter.SCAN_MODE_NONE)
+        } else {
+            BluetoothAdapter.SCAN_MODE_NONE
+        }
+        val scanModeLabel = when (scanMode) {
+            BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE -> "Discoverable"
+            BluetoothAdapter.SCAN_MODE_CONNECTABLE -> "Hidden (Connectable)"
+            BluetoothAdapter.SCAN_MODE_NONE -> if (adapter?.isEnabled == true) "None" else "BT Off"
+            else -> "Unknown"
+        }
+
         return SystemCapabilities(
             apiLevel = Build.VERSION.SDK_INT,
             deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
@@ -63,8 +89,13 @@ class SystemCapabilityInspector(private val context: Context) {
             isLeBroadcastAssistSupported = leBroadcastAssist,
             a2dpSinkProp = RootShell.getSystemProperty("bluetooth.profile.a2dp.sink.enabled", "unset"),
             avrcpControllerProp = RootShell.getSystemProperty("bluetooth.profile.avrcp.controller.enabled", "unset"),
+            avrcpTargetProp = RootShell.getSystemProperty("bluetooth.profile.avrcp.target.enabled", "unset"),
+            classOfDeviceProp = RootShell.getSystemProperty("bluetooth.device.class_of_device", "unset"),
             bapBroadcastSourceProp = RootShell.getSystemProperty("bluetooth.profile.bap.broadcast.source.enabled", "unset"),
             bapBroadcastAssistProp = RootShell.getSystemProperty("bluetooth.profile.bap.broadcast.assist.enabled", "unset"),
+            localBtName = localBtName,
+            btScanModeLabel = scanModeLabel,
+            isBtDiscoverable = scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE,
             canOpenAudioSharingSettings = canAudioSharing,
             canOpenDualAudioSettings = canDualAudio,
             a2dpSinkProxyBound = a2dpSinkProxyBound,

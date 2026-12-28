@@ -69,7 +69,16 @@ class LocalOutputPlayer {
         }
         val track = audioTrack ?: return
         try {
-            track.write(pcm, offset, length, AudioTrack.WRITE_NON_BLOCKING)
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                track.play()
+            }
+            val written = track.write(pcm, offset, length, AudioTrack.WRITE_NON_BLOCKING)
+            if (written == AudioTrack.ERROR_DEAD_OBJECT || written == AudioTrack.ERROR_INVALID_OPERATION) {
+                // Recover seamlessly after Bluetooth audio route change / AudioFlinger restart.
+                if (start(sampleRate, currentLatencyPreset)) {
+                    audioTrack?.write(pcm, offset, length, AudioTrack.WRITE_NON_BLOCKING)
+                }
+            }
         } catch (_: IllegalStateException) {
             // Track released concurrently during stop.
         }

@@ -149,7 +149,12 @@ fun SystemScreen(
                 CapRow("Audio Sharing Settings", if (caps.canOpenAudioSharingSettings) "Present" else "Not found", caps.canOpenAudioSharingSettings)
                 CapRow("Samsung Dual Audio", if (caps.canOpenDualAudioSettings) "Present" else "Not found", caps.canOpenDualAudioSettings)
                 CapRow("A2DP Sink Proxy", if (caps.a2dpSinkProxyBound) "Bound" else "Unavailable", caps.a2dpSinkProxyBound)
+                if (caps.localBtName.isNotBlank()) {
+                    CapRow("BT Device Name", caps.localBtName, true)
+                }
+                CapRow("BT Visibility", caps.btScanModeLabel, caps.isBtDiscoverable)
                 CapRow("prop: a2dp.sink", caps.a2dpSinkProp, caps.a2dpSinkProp == "true")
+                CapRow("prop: class_of_device", caps.classOfDeviceProp, caps.classOfDeviceProp != "unset" && caps.classOfDeviceProp != "unknown")
                 CapRow("prop: bap.broadcast.source", caps.bapBroadcastSourceProp, caps.bapBroadcastSourceProp == "true")
             }
         }
@@ -178,7 +183,7 @@ fun SystemScreen(
                 Button(
                     onClick = {
                         pendingAction = PendingRootAction(
-                            title = "Enable A2DP Sink + AVRCP Controller",
+                            title = "Enable A2DP Sink + TV Speaker CoD (36,4,20)",
                             command = RootShell.buildEnableA2dpSinkCommand()
                         )
                     },
@@ -187,7 +192,7 @@ fun SystemScreen(
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated, contentColor = AccentCyan)
                 ) {
-                    Text("Enable A2DP Sink Properties (Root)")
+                    Text("Enable A2DP Sink + Loudspeaker CoD (Root)")
                 }
 
                 Button(

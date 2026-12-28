@@ -8,8 +8,10 @@ If you run **BtRelay** on a rooted phone or a custom AOSP build, you can unlock 
 ```bash
 su -c "setprop bluetooth.profile.a2dp.sink.enabled true"
 su -c "setprop bluetooth.profile.avrcp.controller.enabled true"
+su -c "setprop bluetooth.profile.avrcp.target.enabled true"
+su -c "setprop bluetooth.device.class_of_device 36,4,20"
 ```
-Toggle Bluetooth **OFF → ON** so the Bluetooth stack reloads the enabled profile, then check **BtRelay → System** for `A2DP Sink Proxy: Bound`.
+Toggle Bluetooth **OFF → ON** so the Bluetooth stack reloads the enabled profile and loudspeaker Class of Device (`36,4,20` prevents TVs/projectors from hiding phones during pairing), then tap **Make Phone Visible to TV** in **BtRelay → Devices** and check **BtRelay → System** for `A2DP Sink Proxy: Bound`.
 
 > **Note:** Many vendor/stock ROMs either ignore runtime `setprop` changes on boot or ship the Bluetooth HAL without `a2dp_sink` audio input routing wired into `audio_policy_configuration.xml`. Full TV-to-phone A2DP Sink routing works best on custom ROMs / Android Automotive builds where `a2dp_sink` is built into the audio policy.
 

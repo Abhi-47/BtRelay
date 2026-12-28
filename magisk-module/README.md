@@ -3,8 +3,10 @@
 Enables the AOSP Bluetooth profile flags needed for **E GATE Atom 4X → Rooted Motorola Edge 50 Pro → Multiple Bluetooth devices** and prepares privileged permission XML for `com.btrelay.app`.
 
 ## What It Enables (`system.prop`)
+- `bluetooth.device.class_of_device=36,4,20` — advertises as Audio/Video Loudspeaker so TVs/projectors don't filter out the phone during pairing
 - `bluetooth.profile.a2dp.sink.enabled=true` — receive stereo Bluetooth audio from the Atom 4X projector
 - `bluetooth.profile.avrcp.controller.enabled=true` — AVRCP media control from the sink side
+- `bluetooth.profile.avrcp.target.enabled=true` — keeps AVRCP target control active
 - `bluetooth.profile.bap.broadcast.source.enabled=true` — LE Audio / **Auracast** broadcast source (supported by Snapdragon 7 Gen 3)
 - `bluetooth.profile.bap.broadcast.assist.enabled=true` — Auracast Broadcast Assistant (BASS)
 - `bluetooth.profile.bap.unicast.client.enabled=true` — LE Audio unicast client
@@ -30,10 +32,11 @@ Needed only if you want BtRelay to call hidden `BluetoothA2dp.connect()` / `Blue
 4. Check **BtRelay → System** → `BLUETOOTH_PRIVILEGED: Granted (priv-app)`.
 
 ## Pairing With E GATE Atom 4X
-1. On Edge 50 Pro: make sure Bluetooth is **ON** and discoverable (*Settings → Connected devices → Pair new device* screen open).
-2. On E GATE Atom 4X: open *Settings → Remotes & Accessories / Bluetooth* → pair with **Motorola Edge 50 Pro**.
-3. If the Atom 4X connects as **Media Audio** into the phone:
-   - Check **BtRelay → System** to confirm `A2DP Sink Proxy: Bound`.
+1. On Edge 50 Pro: make sure Bluetooth is **ON**, then tap **Make Phone Visible to TV (5 min)** inside **BtRelay → Devices** (or keep *Settings → Connected devices → Pair new device* open).
+2. Confirm in **Magisk Action** (or **BtRelay → System**) that `class_of_device` is `36,4,20` and `A2DP Sink Proxy` is `Bound`.
+3. On E GATE Atom 4X: open *Settings → Remotes & Accessories / Bluetooth* → pair with **Motorola Edge 50 Pro**.
+4. If the phone still does not appear on the projector after toggling BT OFF/ON, check `Action` output for `0000110b` / `A2dpSink` — some stock ROMs ignore simultaneous A2DP Source + Sink unless `bluetooth.profile.a2dp.source.enabled=false` is tested temporarily.
+5. If the Atom 4X connects as **Media Audio** into the phone:
    - Use **Auracast / Share** (for multiple LE Audio earbuds) and/or **Wi-Fi Multi-Receiver** (for extra phones with classic Bluetooth headphones).
 
 > **Safety / Rollback:** This module only sets `system.prop` flags, adds one permission XML, and writes a boot diagnostic log — zero vendor/framework binaries modified. To undo completely, disable/remove the module in Magisk/KernelSU and reboot.

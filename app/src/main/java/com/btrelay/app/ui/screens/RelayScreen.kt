@@ -77,6 +77,7 @@ fun RelayScreen(
     onStartRelay: () -> Unit,
     onStopAll: () -> Unit,
     onOpenAudioSharing: () -> Unit,
+    onMakeDiscoverable: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isRelaying = state.mode == RelayMode.HOST_RELAYING
@@ -287,12 +288,25 @@ fun RelayScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "bluetooth.profile.a2dp.sink.enabled = ${state.capabilities.a2dpSinkProp}. " +
-                                "Stock Android blocks receiving stereo Bluetooth audio from a TV. " +
-                                "Use the System/Root tab to enable A2DP Sink on rooted/custom ROMs.",
+                            text = "a2dp.sink = ${state.capabilities.a2dpSinkProp} • class_of_device = ${state.capabilities.classOfDeviceProp}. " +
+                                "Tap 'Make Visible to TV' below before pairing on your TV/projector. " +
+                                "If the TV filters out phones, enable A2DP Sink + Loudspeaker CoD (36,4,20) in System tab and reboot.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted
                         )
+                        Button(
+                            onClick = onMakeDiscoverable,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SurfaceElevated,
+                                contentColor = AccentCyan
+                            )
+                        ) {
+                            Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (state.isBtDiscoverable) "Visible to TV (Discoverable)" else "Make Visible to TV (5 min)")
+                        }
                     }
                 }
             }

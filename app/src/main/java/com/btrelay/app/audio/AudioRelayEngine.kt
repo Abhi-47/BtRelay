@@ -50,18 +50,20 @@ class AudioRelayEngine(
         val inetAddress: InetAddress,
         val port: Int,
         @Volatile var joinedMulticast: Boolean,
+        @Volatile var multicastVerified: Boolean,
         @Volatile var lastSeenMs: Long,
         @Volatile var muted: Boolean = false,
         val packetsSent: AtomicLong = AtomicLong(0L)
     ) {
-        fun toSnapshot(): WifiReceiverClient = WifiReceiverClient(
+        fun toSnapshot(usingMulticast: Boolean): WifiReceiverClient = WifiReceiverClient(
             id = id,
             name = name,
             address = address,
             port = port,
             lastSeenMs = lastSeenMs,
             packetsSent = packetsSent.get(),
-            muted = muted
+            muted = muted,
+            viaMulticast = usingMulticast
         )
     }
 
@@ -147,18 +149,37 @@ class AudioRelayEngine(
 
         // Open TX/multicast sockets off the main thread to avoid NetworkOnMainThreadException.
         socketInitJob = scope.launch {
+            val lanIf = NetworkUtils.findLanNetworkInterface()
             try {
-                multicastGroup = InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
                 broadcastAddress = InetAddress.getByName("255.255.255.255")
                 txSocket = DatagramSocket().apply { broadcast = true }
-                multicastTxSocket = MulticastSocket().apply { timeToLive = 2 }
             } catch (e: Exception) {
-                val msg = "Unable to open Wi-Fi broadcast sockets: ${e.message}"
+                val msg = "Unable to open Wi-Fi unicast socket: ${e.message}"
                 Log.w(tag, msg)
                 onError(msg)
             }
 
-            if (!isRunning) return@launch
+            try {
+                multicastGroup = InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
+                multicastTxSocket = MulticastSocket().apply {
+                    timeToLive = 2
+                    if (lanIf != null) {
+                        runCatching { networkInterface = lanIf }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "Multicast TX unavailable (falling back to unicast): ${e.message}")
+                multicastTxSocket = null
+                multicastGroup = null
+            }
+
+            if (!isRunning || !isActive) {
+                try { txSocket?.close() } catch (_: Exception) {}
+                try { multicastTxSocket?.close() } catch (_: Exception) {}
+                txSocket = null
+                multicastTxSocket = null
+                return@launch
+            }
 
             if (!localPlayer.start(AudioProtocol.SAMPLE_RATE, latencyPreset)) {
                 onError("Unable to initialize local audio playback (AudioTrack).")
@@ -200,6 +221,14 @@ class AudioRelayEngine(
                     InputSource.TEST_TONE -> runTestToneLoop()
                 }
             }
+        }
+    }
+
+    fun updateMulticastEnabled(enabled: Boolean) {
+        multicastEnabled = enabled
+        if (!enabled) {
+            clients.values.forEach { it.multicastVerified = false }
+            emitClients()
         }
     }
 
@@ -279,6 +308,7 @@ class AudioRelayEngine(
             val pkt = DatagramPacket(rxBuf, rxBuf.size)
 
             while (isRunning) {
+                pkt.length = rxBuf.size
                 socket.receive(pkt)
                 val decoded = AudioProtocol.decodeAudioPacket(pkt.data, pkt.length) ?: continue
                 packetsIn.incrementAndGet()
@@ -492,11 +522,13 @@ class AudioRelayEngine(
                 length = alignedChunk,
                 isMuted = isMuted,
                 outBuffer = txPacketBuf,
-                sampleRate = sampleRate
+                sampleRate = sampleRate,
+                isMulticast = true
             )
 
-            // Send multicast once when enabled; only unicast to clients that did NOT join multicast
-            // (prevents duplicate packets / 2x stutter playback on multicast-capable receivers!).
+            // Send multicast when enabled, but ONLY skip unicast for clients that have actually
+            // confirmed receiving FLAG_MULTICAST packets (prevents silent drops on routers/APs
+            // that filter multicast or when IGMP snooping breaks).
             val sentMulticast = if (multicastEnabled && mcastTx != null && mcastGroup != null) {
                 try {
                     val mPacket = DatagramPacket(txPacketBuf, encodedLen, mcastGroup, AudioProtocol.DEFAULT_STREAM_OUT_PORT)
@@ -511,9 +543,11 @@ class AudioRelayEngine(
             }
 
             if (tx != null && clients.isNotEmpty()) {
+                // Clear FLAG_MULTICAST so receivers accurately track whether multicast is arriving.
+                txPacketBuf[11] = (txPacketBuf[11].toInt() and AudioProtocol.FLAG_MULTICAST.inv()).toByte()
                 for (client in clients.values) {
                     if (client.muted) continue
-                    if (sentMulticast && client.joinedMulticast) {
+                    if (sentMulticast && client.multicastVerified) {
                         client.packetsSent.incrementAndGet()
                         continue
                     }
@@ -541,6 +575,7 @@ class AudioRelayEngine(
             val pkt = DatagramPacket(buf, buf.size)
 
             while (isRunning) {
+                pkt.length = buf.size
                 socket.receive(pkt)
                 val msg = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8).trim()
                 if (msg.startsWith("BTRJ|")) {
@@ -551,6 +586,7 @@ class AudioRelayEngine(
                     if (existing != null && existing.address == ip && existing.port == parsed.listenPort) {
                         existing.lastSeenMs = System.currentTimeMillis()
                         existing.joinedMulticast = parsed.joinedMulticast
+                        existing.multicastVerified = parsed.multicastVerified && multicastEnabled
                     } else {
                         clients[parsed.clientId] = ClientEntry(
                             id = parsed.clientId,
@@ -559,6 +595,7 @@ class AudioRelayEngine(
                             inetAddress = addr,
                             port = parsed.listenPort,
                             joinedMulticast = parsed.joinedMulticast,
+                            multicastVerified = parsed.multicastVerified && multicastEnabled,
                             lastSeenMs = System.currentTimeMillis(),
                             muted = existing?.muted ?: false
                         )
@@ -586,7 +623,10 @@ class AudioRelayEngine(
         )
         while (isRunning) {
             if (wifiBroadcastEnabled) {
-                broadcastAddress?.let { bcast ->
+                val bcastTargets = NetworkUtils.getBroadcastAddresses().ifEmpty {
+                    listOfNotNull(broadcastAddress)
+                }
+                for (bcast in bcastTargets) {
                     try {
                         txSocket?.send(
                             DatagramPacket(
@@ -664,6 +704,11 @@ class AudioRelayEngine(
     }
 
     private fun emitClients() {
-        onClientsChanged(clients.values.map { it.toSnapshot() }.sortedBy { it.name.lowercase() })
+        val mcastActive = multicastEnabled && multicastTxSocket != null && multicastGroup != null
+        onClientsChanged(
+            clients.values
+                .map { it.toSnapshot(usingMulticast = mcastActive && it.multicastVerified) }
+                .sortedBy { it.name.lowercase() }
+        )
     }
 }

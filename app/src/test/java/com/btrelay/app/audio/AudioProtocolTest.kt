@@ -42,12 +42,14 @@ class AudioProtocolTest {
             isMuted = false,
             outBuffer = out,
             sampleRate = 44_100,
-            channels = 2
+            channels = 2,
+            isMulticast = true
         )
         val dec44 = AudioProtocol.decodeAudioPacket(out, len44)
         assertNotNull(dec44)
         assertEquals(44_100, dec44!!.sampleRate)
         assertFalse(dec44.isMuted)
+        assertTrue(dec44.isMulticast)
     }
 
     @Test
@@ -59,6 +61,7 @@ class AudioProtocolTest {
         assertEquals(AudioProtocol.SAMPLE_RATE, decoded.sampleRate)
         assertEquals(100, decoded.pcmLength)
         assertFalse(decoded.isMuted)
+        assertFalse(decoded.isMulticast)
     }
 
     @Test
@@ -81,17 +84,65 @@ class AudioProtocolTest {
     }
 
     @Test
-    fun joinMessageSupportsMulticastFlagAndLegacyFormat() {
-        val msg = String(AudioProtocol.buildJoinMessage("abc123", "Pixel", 5005, joinedMulticast = true))
+    fun joinMessageSupportsMulticastVerificationAndLegacyFormats() {
+        val msg = String(
+            AudioProtocol.buildJoinMessage(
+                clientId = "abc123",
+                clientName = "Pixel",
+                listenPort = 5005,
+                joinedMulticast = true,
+                multicastVerified = true
+            )
+        )
         val parsed = AudioProtocol.parseJoinMessage(msg)
         assertNotNull(parsed)
         assertEquals("abc123", parsed!!.clientId)
         assertEquals("Pixel", parsed.clientName)
         assertEquals(5005, parsed.listenPort)
         assertTrue(parsed.joinedMulticast)
+        assertTrue(parsed.multicastVerified)
 
-        val legacy = AudioProtocol.parseJoinMessage("BTRJ|old1|Phone B|5005")
-        assertNotNull(legacy)
-        assertFalse(legacy!!.joinedMulticast)
+        val legacy5 = AudioProtocol.parseJoinMessage("BTRJ|old5|Phone B|5005|1")
+        assertNotNull(legacy5)
+        assertTrue(legacy5!!.joinedMulticast)
+        assertFalse(legacy5.multicastVerified)
+
+        val legacy4 = AudioProtocol.parseJoinMessage("BTRJ|old1|Phone B|5005")
+        assertNotNull(legacy4)
+        assertFalse(legacy4!!.joinedMulticast)
+        assertFalse(legacy4.multicastVerified)
+    }
+
+    @Test
+    fun sequenceDeduplicatorRejectsDuplicatesAndHandlesRestart() {
+        val dedup = AudioProtocol.SequenceDeduplicator(windowSize = 4)
+        assertTrue(dedup.accept(-1)) // raw PCM always accepted
+        assertTrue(dedup.accept(-1))
+        assertTrue(dedup.accept(10))
+        assertFalse(dedup.accept(10))
+        assertTrue(dedup.accept(11))
+        assertTrue(dedup.accept(12))
+        assertTrue(dedup.accept(13))
+        assertFalse(dedup.accept(11))
+        // Window rotated past 10 -> host restart/wrap accepts old values cleanly
+        assertTrue(dedup.accept(14))
+        assertTrue(dedup.accept(10))
+        dedup.reset()
+        assertTrue(dedup.accept(10))
+    }
+
+    @Test
+    fun parseHostAndPortHandlesOptionalPort() {
+        val plain = NetworkUtils.parseHostAndPort(" 192.168.1.42 ", 5005)
+        assertEquals("192.168.1.42", plain.host)
+        assertEquals(5005, plain.port)
+
+        val withPort = NetworkUtils.parseHostAndPort("192.168.1.42:5100", 5005)
+        assertEquals("192.168.1.42", withPort.host)
+        assertEquals(5100, withPort.port)
+
+        val badPort = NetworkUtils.parseHostAndPort("192.168.1.42:99", 5005)
+        assertEquals("192.168.1.42:99", badPort.host)
+        assertEquals(5005, badPort.port)
     }
 }

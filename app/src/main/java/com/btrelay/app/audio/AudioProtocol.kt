@@ -12,7 +12,7 @@ import java.nio.charset.StandardCharsets
  *   4..7   uint32 sequence number (big-endian)
  *   8..9   uint16 sample rate / 10 (e.g., 4800 => 48000 Hz, 4410 => 44100 Hz)
  *   10     uint8 channels (2 = stereo)
- *   11     uint8 flags (bit 0 = muted)
+ *   11     uint8 flags (bit 0 = muted, bit 1 = sent via multicast)
  *   12..N  interleaved signed 16-bit little-endian PCM samples
  *
  * Incoming TV/PC UDP streams may either use BTR1 headers OR raw PCM16LE stereo bytes
@@ -22,8 +22,8 @@ import java.nio.charset.StandardCharsets
  *   "BTRD|<hostName>|<streamPort>|<controlPort>|<inputLabel>"
  *
  * Control message from receiver -> host (UDP on CONTROL_PORT):
- *   "BTRJ|<clientId>|<clientName>|<listenPort>|<joinedMulticast:0|1>" (join / keepalive)
- *   "BTRL|<clientId>"                                                 (leave)
+ *   "BTRJ|<clientId>|<clientName>|<listenPort>|<joinedMulticast:0|1>|<multicastVerified:0|1>" (join / keepalive)
+ *   "BTRL|<clientId>"                                                                         (leave)
  */
 object AudioProtocol {
     const val SAMPLE_RATE = 48_000
@@ -39,6 +39,8 @@ object AudioProtocol {
     const val MULTICAST_GROUP = "239.255.42.99"
 
     const val HEADER_SIZE = 12
+    const val FLAG_MUTED = 1
+    const val FLAG_MULTICAST = 2
     val MAGIC_BYTES: ByteArray = byteArrayOf('B'.code.toByte(), 'T'.code.toByte(), 'R'.code.toByte(), '1'.code.toByte())
 
     // 256 stereo frames = 1024 bytes (~5.33 ms at 48 kHz) — fits comfortably inside Ethernet/Wi-Fi MTU (1500 B).
@@ -50,9 +52,34 @@ object AudioProtocol {
         val sampleRate: Int,
         val channels: Int,
         val isMuted: Boolean,
+        val isMulticast: Boolean = false,
         val pcmBytes: ByteArray,
         val pcmLength: Int
     )
+
+    /**
+     * GC-free ring buffer to reject duplicate BTR1 sequence numbers when unicast fallback
+     * and multicast briefly overlap. Raw PCM packets (seq < 0) are always accepted.
+     */
+    class SequenceDeduplicator(private val windowSize: Int = 64) {
+        private val ring = IntArray(windowSize) { Int.MIN_VALUE }
+        private var writeIndex = 0
+
+        fun accept(sequence: Int): Boolean {
+            if (sequence < 0) return true
+            for (i in 0 until windowSize) {
+                if (ring[i] == sequence) return false
+            }
+            ring[writeIndex] = sequence
+            writeIndex = (writeIndex + 1) % windowSize
+            return true
+        }
+
+        fun reset() {
+            ring.fill(Int.MIN_VALUE)
+            writeIndex = 0
+        }
+    }
 
     fun encodeAudioPacket(
         sequence: Int,
@@ -62,7 +89,8 @@ object AudioProtocol {
         isMuted: Boolean,
         outBuffer: ByteArray,
         sampleRate: Int = SAMPLE_RATE,
-        channels: Int = CHANNELS
+        channels: Int = CHANNELS,
+        isMulticast: Boolean = false
     ): Int {
         require(outBuffer.size >= HEADER_SIZE + length) { "Output buffer too small" }
         outBuffer[0] = MAGIC_BYTES[0]
@@ -79,7 +107,8 @@ object AudioProtocol {
         outBuffer[8] = ((scaledRate ushr 8) and 0xFF).toByte()
         outBuffer[9] = (scaledRate and 0xFF).toByte()
         outBuffer[10] = channels.coerceIn(1, 2).toByte()
-        outBuffer[11] = if (isMuted) 1 else 0
+        val flags = (if (isMuted) FLAG_MUTED else 0) or (if (isMulticast) FLAG_MULTICAST else 0)
+        outBuffer[11] = flags.toByte()
 
         System.arraycopy(pcm, offset, outBuffer, HEADER_SIZE, length)
         return HEADER_SIZE + length
@@ -110,7 +139,8 @@ object AudioProtocol {
                 sequence = seq,
                 sampleRate = if (sampleRate in 8_000..192_000) sampleRate else SAMPLE_RATE,
                 channels = if (channels in 1..2) channels else CHANNELS,
-                isMuted = (flags and 1) != 0,
+                isMuted = (flags and FLAG_MUTED) != 0,
+                isMulticast = (flags and FLAG_MULTICAST) != 0,
                 pcmBytes = payload,
                 pcmLength = alignedPayload
             )
@@ -168,19 +198,22 @@ object AudioProtocol {
         clientId: String,
         clientName: String,
         listenPort: Int,
-        joinedMulticast: Boolean = false
+        joinedMulticast: Boolean = false,
+        multicastVerified: Boolean = false
     ): ByteArray {
         val safeId = clientId.replace("|", "").take(24)
         val safeName = clientName.replace("|", " ").take(28)
         val mcastFlag = if (joinedMulticast) 1 else 0
-        return "BTRJ|$safeId|$safeName|$listenPort|$mcastFlag".toByteArray(StandardCharsets.UTF_8)
+        val verifiedFlag = if (multicastVerified) 1 else 0
+        return "BTRJ|$safeId|$safeName|$listenPort|$mcastFlag|$verifiedFlag".toByteArray(StandardCharsets.UTF_8)
     }
 
     data class ParsedJoin(
         val clientId: String,
         val clientName: String,
         val listenPort: Int,
-        val joinedMulticast: Boolean
+        val joinedMulticast: Boolean,
+        val multicastVerified: Boolean = false
     )
 
     fun parseJoinMessage(text: String): ParsedJoin? {
@@ -190,11 +223,13 @@ object AudioProtocol {
         val name = parts[2].ifBlank { "Receiver Phone" }
         val listenPort = parts[3].toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_STREAM_OUT_PORT
         val joinedMulticast = parts.getOrNull(4)?.trim() == "1"
+        val multicastVerified = parts.getOrNull(5)?.trim() == "1"
         return ParsedJoin(
             clientId = id,
             clientName = name,
             listenPort = listenPort,
-            joinedMulticast = joinedMulticast
+            joinedMulticast = joinedMulticast,
+            multicastVerified = multicastVerified
         )
     }
 

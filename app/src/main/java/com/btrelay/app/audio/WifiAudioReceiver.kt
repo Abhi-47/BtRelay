@@ -10,15 +10,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
-import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -33,6 +33,8 @@ class WifiAudioReceiver(
     private val localPlayer = LocalOutputPlayer()
     private val clientId = UUID.randomUUID().toString().take(12)
     private val discovered = ConcurrentHashMap<String, DiscoveredHost>()
+    private val dedup = AudioProtocol.SequenceDeduplicator(64)
+    private val heartbeatWake = Channel<Unit>(Channel.CONFLATED)
     private val packetsIn = AtomicLong(0)
     private val bytesWindow = AtomicLong(0)
 
@@ -42,12 +44,16 @@ class WifiAudioReceiver(
     private var statsJob: Job? = null
 
     @Volatile private var discoveryMulticastLock: WifiManager.MulticastLock? = null
+    @Volatile private var streamMulticastLock: WifiManager.MulticastLock? = null
     @Volatile private var discoverySocket: MulticastSocket? = null
     @Volatile private var streamSocket: DatagramSocket? = null
     @Volatile private var isReceiving: Boolean = false
     @Volatile private var connectedHostIp: String? = null
     @Volatile private var connectedControlPort: Int = AudioProtocol.DEFAULT_CONTROL_PORT
     @Volatile private var joinedStreamMulticast: Boolean = false
+    @Volatile private var multicastVerified: Boolean = false
+    @Volatile private var lastMulticastPacketMs: Long = 0L
+    @Volatile private var lastPacketMuted: Boolean = false
     @Volatile private var latestLeft = 0f
     @Volatile private var latestRight = 0f
     @Volatile private var lastPacketMs = 0L
@@ -59,11 +65,18 @@ class WifiAudioReceiver(
         acquireDiscoveryMulticastLock()
         discoveryJob = scope.launch {
             try {
+                val lanIf = NetworkUtils.findLanNetworkInterface()
                 val socket = MulticastSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(AudioProtocol.DEFAULT_DISCOVERY_PORT))
                     try {
-                        joinGroup(InetAddress.getByName(AudioProtocol.MULTICAST_GROUP))
+                        val group = InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
+                        if (lanIf != null) {
+                            joinGroup(InetSocketAddress(group, AudioProtocol.DEFAULT_DISCOVERY_PORT), lanIf)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            joinGroup(group)
+                        }
                     } catch (_: Exception) {
                         // Still receives subnet UDP broadcasts even if multicast join fails.
                     }
@@ -72,11 +85,12 @@ class WifiAudioReceiver(
                 val buf = ByteArray(512)
                 val pkt = DatagramPacket(buf, buf.size)
                 while (true) {
+                    pkt.length = buf.size
                     socket.receive(pkt)
                     val senderAddr = pkt.address ?: continue
                     val ip = senderAddr.hostAddress ?: continue
                     // Skip our own Host beacons so a phone doesn't try to connect to itself.
-                    if (isLocalAddress(ip)) continue
+                    if (NetworkUtils.isLocalIpv4Address(ip)) continue
                     val parsed = AudioProtocol.parseDiscoveryBeacon(pkt.data, pkt.length) ?: continue
                     discovered[ip] = DiscoveredHost(
                         hostName = parsed.hostName,
@@ -121,9 +135,14 @@ class WifiAudioReceiver(
         connectedHostIp = trimmedIp
         connectedControlPort = controlPort
         joinedStreamMulticast = false
+        multicastVerified = false
+        lastMulticastPacketMs = 0L
+        lastPacketMuted = false
+        dedup.reset()
         packetsIn.set(0)
         bytesWindow.set(0)
         lastPacketMs = System.currentTimeMillis()
+        acquireStreamMulticastLock()
 
         streamJob = scope.launch {
             val hostAddr = try {
@@ -131,6 +150,7 @@ class WifiAudioReceiver(
             } catch (e: Exception) {
                 isReceiving = false
                 connectedHostIp = null
+                releaseStreamMulticastLock()
                 onError("Invalid host address '$trimmedIp': ${e.message}")
                 onStats(AudioStats(activeInputLabel = "Idle", statusMessage = "Invalid host address"))
                 return@launch
@@ -139,12 +159,21 @@ class WifiAudioReceiver(
             if (!localPlayer.start(AudioProtocol.SAMPLE_RATE, latencyPreset)) {
                 isReceiving = false
                 connectedHostIp = null
+                releaseStreamMulticastLock()
                 onError("Unable to initialize local audio playback (AudioTrack).")
                 return@launch
             }
 
-            // Start heartbeat after we know whether stream multicast join succeeded.
+            // Start heartbeat after we bind the receive socket and attempt multicast join.
             val joinedMcast = bindReceiveSocket(streamPort)
+            if (streamSocket == null) {
+                isReceiving = false
+                connectedHostIp = null
+                localPlayer.stop()
+                releaseStreamMulticastLock()
+                onStats(AudioStats(activeInputLabel = "Idle", statusMessage = "Failed to bind UDP port $streamPort"))
+                return@launch
+            }
             joinedStreamMulticast = joinedMcast
 
             heartbeatJob = scope.launch { runHeartbeatLoop(hostAddr, streamPort, controlPort) }
@@ -160,6 +189,10 @@ class WifiAudioReceiver(
         isReceiving = false
         connectedHostIp = null
         joinedStreamMulticast = false
+        multicastVerified = false
+        lastMulticastPacketMs = 0L
+        lastPacketMuted = false
+        dedup.reset()
 
         heartbeatJob?.cancel()
         streamJob?.cancel()
@@ -171,6 +204,7 @@ class WifiAudioReceiver(
         try { streamSocket?.close() } catch (_: Exception) {}
         streamSocket = null
         localPlayer.stop()
+        releaseStreamMulticastLock()
 
         if (hostIp != null) {
             scope.launch {
@@ -191,13 +225,20 @@ class WifiAudioReceiver(
 
     private fun bindReceiveSocket(listenPort: Int): Boolean {
         return try {
+            val lanIf = NetworkUtils.findLanNetworkInterface()
             val socket = MulticastSocket(null).apply {
                 reuseAddress = true
                 receiveBufferSize = 256 * 1024
                 bind(InetSocketAddress(listenPort))
             }
             val joined = try {
-                socket.joinGroup(InetAddress.getByName(AudioProtocol.MULTICAST_GROUP))
+                val group = InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
+                if (lanIf != null) {
+                    socket.joinGroup(InetSocketAddress(group, listenPort), lanIf)
+                } else {
+                    @Suppress("DEPRECATION")
+                    socket.joinGroup(group)
+                }
                 true
             } catch (_: Exception) {
                 false
@@ -217,10 +258,24 @@ class WifiAudioReceiver(
             val pkt = DatagramPacket(rxBuf, rxBuf.size)
 
             while (isReceiving) {
+                pkt.length = rxBuf.size
                 socket.receive(pkt)
                 val decoded = AudioProtocol.decodeAudioPacket(pkt.data, pkt.length) ?: continue
+                // Track multicast health before dedup so multicast packets confirm delivery even
+                // if the unicast copy arrived slightly earlier.
+                if (decoded.isMulticast) {
+                    lastMulticastPacketMs = System.currentTimeMillis()
+                    if (!multicastVerified) {
+                        multicastVerified = true
+                        heartbeatWake.trySend(Unit)
+                    }
+                }
+                // Reject duplicate BTR1 frames when unicast fallback and multicast overlap.
+                if (!dedup.accept(decoded.sequence)) continue
+
                 packetsIn.incrementAndGet()
                 lastPacketMs = System.currentTimeMillis()
+                lastPacketMuted = decoded.isMuted
                 bytesWindow.addAndGet(decoded.pcmLength.toLong())
 
                 val levels = AudioMath.applyGainAndMeasureStereoRms(
@@ -251,7 +306,8 @@ class WifiAudioReceiver(
                 clientId = clientId,
                 clientName = clientName,
                 listenPort = streamPort,
-                joinedMulticast = joinedStreamMulticast
+                joinedMulticast = joinedStreamMulticast,
+                multicastVerified = multicastVerified
             )
             try {
                 DatagramSocket().use { sock ->
@@ -259,7 +315,9 @@ class WifiAudioReceiver(
                 }
             } catch (_: Exception) {
             }
-            delay(3000)
+            withTimeoutOrNull(3_000L) {
+                heartbeatWake.receive()
+            }
         }
     }
 
@@ -274,11 +332,20 @@ class WifiAudioReceiver(
             val kbps = ((bytes * 8.0) / 1000.0 / dtSec).toInt()
             latestLeft *= 0.88f
             latestRight *= 0.88f
+
+            // If multicast stops arriving (e.g. IGMP timeout or Wi-Fi roam), fall back to unicast immediately.
+            if (multicastVerified && (now - lastMulticastPacketMs) > 4_000L) {
+                multicastVerified = false
+                heartbeatWake.trySend(Unit)
+            }
+
             val idleMs = now - lastPacketMs
+            val transport = if (multicastVerified) "Multicast" else "Unicast"
             val status = when {
                 packetsIn.get() == 0L -> "Joined $hostIp — waiting for audio packets..."
                 idleMs > 3_000L -> "No packets from $hostIp (${idleMs / 1000}s)"
-                else -> "Streaming from $hostIp to local Bluetooth"
+                lastPacketMuted -> "Connected to $hostIp (Host is muted)"
+                else -> "Streaming from $hostIp ($transport)"
             }
             onStats(
                 AudioStats(
@@ -299,19 +366,6 @@ class WifiAudioReceiver(
         onHostsChanged(discovered.values.sortedByDescending { it.lastSeenMs })
     }
 
-    private fun isLocalAddress(ip: String): Boolean {
-        if (ip == "127.0.0.1" || ip == "::1") return true
-        return runCatching {
-            val nis = NetworkInterface.getNetworkInterfaces() ?: return false
-            for (ni in nis) {
-                for (addr in ni.inetAddresses) {
-                    if (addr is Inet4Address && addr.hostAddress == ip) return true
-                }
-            }
-            false
-        }.getOrDefault(false)
-    }
-
     private fun acquireDiscoveryMulticastLock() {
         if (discoveryMulticastLock != null) return
         runCatching {
@@ -328,5 +382,23 @@ class WifiAudioReceiver(
             discoveryMulticastLock?.let { if (it.isHeld) it.release() }
         }
         discoveryMulticastLock = null
+    }
+
+    private fun acquireStreamMulticastLock() {
+        if (streamMulticastLock != null) return
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            streamMulticastLock = wm?.createMulticastLock("BtRelay::StreamLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseStreamMulticastLock() {
+        runCatching {
+            streamMulticastLock?.let { if (it.isHeld) it.release() }
+        }
+        streamMulticastLock = null
     }
 }

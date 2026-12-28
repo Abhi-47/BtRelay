@@ -80,6 +80,7 @@ private fun BtRelayRoot(controller: RelayController) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_CONNECT)
                 add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
             } else {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
@@ -189,6 +190,7 @@ private fun BtRelayRoot(controller: RelayController) {
                 onStartRelay = controller::startHostRelay,
                 onStopAll = { controller.stopAll() },
                 onOpenAudioSharing = controller::openAudioSharingSettings,
+                onMakeDiscoverable = { controller.makeBtDiscoverable() },
                 modifier = contentModifier
             )
             1 -> DevicesScreen(
@@ -196,6 +198,7 @@ private fun BtRelayRoot(controller: RelayController) {
                 onStartScan = controller::startBtScan,
                 onStopScan = controller::stopBtScan,
                 onRefresh = controller::refreshBtDevices,
+                onMakeDiscoverable = { controller.makeBtDiscoverable() },
                 onConnectBt = controller::connectBtDevice,
                 onConnectBtSink = controller::connectBtA2dpSink,
                 onOpenBtSettings = controller::openBluetoothSettings,

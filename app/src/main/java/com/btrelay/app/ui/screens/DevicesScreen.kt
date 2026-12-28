@@ -61,6 +61,7 @@ fun DevicesScreen(
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
     onRefresh: () -> Unit,
+    onMakeDiscoverable: () -> Unit,
     onConnectBt: (String) -> Unit,
     onConnectBtSink: (String) -> Unit,
     onOpenBtSettings: () -> Unit,
@@ -105,6 +106,26 @@ fun DevicesScreen(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", modifier = Modifier.size(18.dp))
                 }
+            }
+        }
+
+        item {
+            Button(
+                onClick = onMakeDiscoverable,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (state.isBtDiscoverable) AccentGreen.copy(alpha = 0.2f) else SurfaceElevated,
+                    contentColor = if (state.isBtDiscoverable) AccentGreen else AccentCyan
+                )
+            ) {
+                Icon(Icons.Rounded.Tv, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (state.isBtDiscoverable) "Visible to TV (Discoverable)" else "Make Phone Visible to TV (5 min)",
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
             }
         }
 
@@ -224,7 +245,8 @@ private fun WifiClientCard(
             Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = if (client.muted) TextMuted else AccentGreen)
             Column(modifier = Modifier.weight(1f)) {
                 Text(client.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                Text("${client.address}:${client.port} • ${client.packetsSent} pkts", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                val transport = if (client.viaMulticast) "multicast" else "unicast"
+                Text("${client.address}:${client.port} • $transport • ${client.packetsSent} pkts", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             IconButton(onClick = onToggleMute) {
                 Icon(

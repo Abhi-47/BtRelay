@@ -23,6 +23,7 @@ class BluetoothHub(
     private val onDevicesUpdated: (List<BtDeviceInfo>) -> Unit,
     private val onScanningChanged: (Boolean) -> Unit,
     private val onSinkProxyChanged: (Boolean) -> Unit,
+    private val onDiscoverableChanged: (Boolean) -> Unit = {},
     private val onMessage: (String) -> Unit
 ) {
     companion object {
@@ -93,6 +94,10 @@ class BluetoothHub(
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_STARTED -> onScanningChanged(true)
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> onScanningChanged(false)
+                BluetoothAdapter.ACTION_SCAN_MODE_CHANGED -> {
+                    val mode = intent.getIntExtra(BluetoothAdapter.EXTRA_SCAN_MODE, BluetoothAdapter.SCAN_MODE_NONE)
+                    onDiscoverableChanged(mode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE)
+                }
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
                     val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                     if (btState == BluetoothAdapter.STATE_ON) {
@@ -102,8 +107,10 @@ class BluetoothHub(
                         a2dpSinkProxy = null
                         leAudioProxy = null
                         onSinkProxyChanged(false)
+                        onDiscoverableChanged(false)
                     }
                     refreshDevices()
+                    onDiscoverableChanged(isDiscoverable())
                 }
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> refreshDevices()
@@ -115,6 +122,7 @@ class BluetoothHub(
         registerReceiverIfNeeded()
         bindProfiles()
         refreshDevices()
+        onDiscoverableChanged(isDiscoverable())
     }
 
     fun stop() {
@@ -156,6 +164,74 @@ class BluetoothHub(
             ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
         }
+    }
+
+    fun hasAdvertisePermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.BLUETOOTH_ADVERTISE) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun isDiscoverable(): Boolean {
+        val btAdapter = adapter ?: return false
+        if (!btAdapter.isEnabled || !hasConnectPermission()) return false
+        return runCatching {
+            btAdapter.scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun requestDiscoverable(durationSeconds: Int = 300) {
+        val btAdapter = adapter
+        if (btAdapter == null) {
+            onMessage("Bluetooth adapter unavailable on this device.")
+            return
+        }
+        if (!btAdapter.isEnabled) {
+            onMessage("Turn on Bluetooth first.")
+            openBluetoothSettings()
+            return
+        }
+        // Privileged priv-app install can switch scan mode directly without a system dialog.
+        val hasPriv = ContextCompat.checkSelfPermission(
+            context,
+            "android.permission.BLUETOOTH_PRIVILEGED"
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPriv && tryPrivilegedDiscoverable(btAdapter)) {
+            onDiscoverableChanged(true)
+            onMessage("Phone is now discoverable to TV/projector over Bluetooth.")
+            return
+        }
+        if (!hasAdvertisePermission()) {
+            onMessage("Grant Bluetooth Advertise permission (Nearby devices) to become visible to TV.")
+            openBluetoothSettings()
+            return
+        }
+        val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, durationSeconds.coerceIn(60, 3600))
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure {
+            onMessage("Could not open discoverability dialog: ${it.message}. Opening Bluetooth settings.")
+            openBluetoothSettings()
+        }
+    }
+
+    private fun tryPrivilegedDiscoverable(btAdapter: BluetoothAdapter): Boolean {
+        return runCatching {
+            val method = btAdapter.javaClass.getMethod("setScanMode", Int::class.javaPrimitiveType)
+            when (val res = method.invoke(btAdapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE)) {
+                is Boolean -> res
+                is Int -> res == 0 // BluetoothStatusCodes.SUCCESS
+                else -> false
+            }
+        }.getOrDefault(false)
     }
 
     fun bindProfiles() {
@@ -408,6 +484,7 @@ class BluetoothHub(
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothAdapter.ACTION_SCAN_MODE_CHANGED)
         }
         ContextCompat.registerReceiver(context, btReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         receiverRegistered = true

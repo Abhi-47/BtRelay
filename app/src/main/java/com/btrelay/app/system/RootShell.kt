@@ -43,7 +43,9 @@ object RootShell {
     fun buildEnableA2dpSinkCommand(): String {
         return "setprop bluetooth.profile.a2dp.sink.enabled true && " +
             "setprop bluetooth.profile.avrcp.controller.enabled true && " +
-            "echo 'Properties updated. Toggle Bluetooth OFF/ON (or reboot) to reload stack.'"
+            "setprop bluetooth.profile.avrcp.target.enabled true && " +
+            "setprop bluetooth.device.class_of_device 36,4,20 && " +
+            "echo 'A2DP Sink + Loudspeaker Class of Device (36,4,20) updated. Toggle Bluetooth OFF/ON (or reboot) to reload stack.'"
     }
 
     fun buildEnableAuracastCommand(): String {
@@ -54,6 +56,8 @@ object RootShell {
     }
 
     fun buildDumpBluetoothPropsCommand(): String {
-        return "getprop | grep -iE 'bluetooth\\.profile\\.(a2dp|avrcp|bap|csip|hap)' || true"
+        return "getprop | grep -iE 'bluetooth\\.(profile\\.(a2dp|avrcp|bap|csip|hap)|device\\.class_of_device)' | sort; " +
+            "echo '--- Bluetooth Manager ---'; " +
+            "dumpsys bluetooth_manager 2>/dev/null | grep -iE 'enabled:|name:|class|scanmode|a2dpsink|0000110b|leaudio|broadcast' | head -n 30 || true"
     }
 }
