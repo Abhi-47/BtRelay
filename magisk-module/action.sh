@@ -23,4 +23,7 @@ echo ""
 echo "[All matching bluetooth.profile.* props]"
 getprop | grep -iE 'bluetooth\.profile\.(a2dp|avrcp|bap)' | sort
 echo ""
+echo "[Running Bluetooth stack check]"
+dumpsys bluetooth_manager 2>/dev/null | grep -iE 'A2dpSink|LeAudio|Broadcast|enabled:' | head -n 20 || echo "(dumpsys unavailable)"
+echo ""
 echo "Log saved at /data/local/tmp/btrelay_magisk.log"

@@ -15,7 +15,8 @@ set_perm "$MODPATH/system/etc/permissions/privapp-permissions-btrelay.xml" 0 0 0
 
 if [ -f "$MODPATH/system/priv-app/BtRelay/BtRelay.apk" ]; then
     ui_print "- Found bundled BtRelay.apk — installing as priv-app"
-    set_perm "$MODPATH/system/priv-app/BtRelay/BtRelay.apk" 0 0 0644
+    set_perm_recursive "$MODPATH/system/priv-app" 0 0 0755 0644
+    chcon -R u:object_r:system_file:s0 "$MODPATH/system/priv-app" 2>/dev/null || true
 else
     ui_print "- No bundled BtRelay.apk found (optional)."
     ui_print "  Install BtRelay normally, or place BtRelay.apk in"

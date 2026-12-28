@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets
  * Audio packet ("BTR1" header, 12 bytes + PCM16LE stereo payload):
  *   0..3   ASCII "BTR1"
  *   4..7   uint32 sequence number (big-endian)
- *   8..9   uint16 sample rate / 10 (e.g., 4800 => 48000 Hz)
+ *   8..9   uint16 sample rate / 10 (e.g., 4800 => 48000 Hz, 4410 => 44100 Hz)
  *   10     uint8 channels (2 = stereo)
  *   11     uint8 flags (bit 0 = muted)
  *   12..N  interleaved signed 16-bit little-endian PCM samples
@@ -22,8 +22,8 @@ import java.nio.charset.StandardCharsets
  *   "BTRD|<hostName>|<streamPort>|<controlPort>|<inputLabel>"
  *
  * Control message from receiver -> host (UDP on CONTROL_PORT):
- *   "BTRJ|<clientId>|<clientName>|<listenPort>"   (join / keepalive)
- *   "BTRL|<clientId>"                              (leave)
+ *   "BTRJ|<clientId>|<clientName>|<listenPort>|<joinedMulticast:0|1>" (join / keepalive)
+ *   "BTRL|<clientId>"                                                 (leave)
  */
 object AudioProtocol {
     const val SAMPLE_RATE = 48_000
@@ -60,7 +60,9 @@ object AudioProtocol {
         offset: Int,
         length: Int,
         isMuted: Boolean,
-        outBuffer: ByteArray
+        outBuffer: ByteArray,
+        sampleRate: Int = SAMPLE_RATE,
+        channels: Int = CHANNELS
     ): Int {
         require(outBuffer.size >= HEADER_SIZE + length) { "Output buffer too small" }
         outBuffer[0] = MAGIC_BYTES[0]
@@ -73,10 +75,10 @@ object AudioProtocol {
         outBuffer[6] = ((sequence ushr 8) and 0xFF).toByte()
         outBuffer[7] = (sequence and 0xFF).toByte()
 
-        val scaledRate = SAMPLE_RATE / 10
+        val scaledRate = (sampleRate.coerceIn(8_000, 192_000)) / 10
         outBuffer[8] = ((scaledRate ushr 8) and 0xFF).toByte()
         outBuffer[9] = (scaledRate and 0xFF).toByte()
-        outBuffer[10] = CHANNELS.toByte()
+        outBuffer[10] = channels.coerceIn(1, 2).toByte()
         outBuffer[11] = if (isMuted) 1 else 0
 
         System.arraycopy(pcm, offset, outBuffer, HEADER_SIZE, length)
@@ -95,21 +97,22 @@ object AudioProtocol {
         if (length <= 0) return null
         return if (hasMagicHeader(data, length)) {
             val payloadLen = length - HEADER_SIZE
-            if (payloadLen <= 0) return null
+            val alignedPayload = payloadLen - (payloadLen % FRAME_BYTES_PER_SAMPLE_PAIR)
+            if (alignedPayload <= 0) return null
             val bb = ByteBuffer.wrap(data, 4, 8).order(ByteOrder.BIG_ENDIAN)
             val seq = bb.int
             val sampleRate = (bb.short.toInt() and 0xFFFF) * 10
             val channels = bb.get().toInt() and 0xFF
             val flags = bb.get().toInt() and 0xFF
-            val payload = ByteArray(payloadLen)
-            System.arraycopy(data, HEADER_SIZE, payload, 0, payloadLen)
+            val payload = ByteArray(alignedPayload)
+            System.arraycopy(data, HEADER_SIZE, payload, 0, alignedPayload)
             DecodedAudioPacket(
                 sequence = seq,
                 sampleRate = if (sampleRate in 8_000..192_000) sampleRate else SAMPLE_RATE,
                 channels = if (channels in 1..2) channels else CHANNELS,
                 isMuted = (flags and 1) != 0,
                 pcmBytes = payload,
-                pcmLength = payloadLen
+                pcmLength = alignedPayload
             )
         } else {
             // Raw PCM16LE stereo fallback (for direct ffmpeg / TV sender streams).
@@ -151,8 +154,8 @@ object AudioProtocol {
         val text = String(data, 0, length, StandardCharsets.UTF_8).trim()
         val parts = text.split("|")
         if (parts.size < 5 || parts[0] != "BTRD") return null
-        val streamPort = parts[2].toIntOrNull() ?: return null
-        val controlPort = parts[3].toIntOrNull() ?: return null
+        val streamPort = parts[2].toIntOrNull()?.takeIf { it in 1024..65535 } ?: return null
+        val controlPort = parts[3].toIntOrNull()?.takeIf { it in 1024..65535 } ?: return null
         return ParsedBeacon(
             hostName = parts[1].ifBlank { "BtRelay Host" },
             streamPort = streamPort,
@@ -161,12 +164,42 @@ object AudioProtocol {
         )
     }
 
-    fun buildJoinMessage(clientId: String, clientName: String, listenPort: Int): ByteArray {
+    fun buildJoinMessage(
+        clientId: String,
+        clientName: String,
+        listenPort: Int,
+        joinedMulticast: Boolean = false
+    ): ByteArray {
+        val safeId = clientId.replace("|", "").take(24)
         val safeName = clientName.replace("|", " ").take(28)
-        return "BTRJ|$clientId|$safeName|$listenPort".toByteArray(StandardCharsets.UTF_8)
+        val mcastFlag = if (joinedMulticast) 1 else 0
+        return "BTRJ|$safeId|$safeName|$listenPort|$mcastFlag".toByteArray(StandardCharsets.UTF_8)
+    }
+
+    data class ParsedJoin(
+        val clientId: String,
+        val clientName: String,
+        val listenPort: Int,
+        val joinedMulticast: Boolean
+    )
+
+    fun parseJoinMessage(text: String): ParsedJoin? {
+        val parts = text.trim().split("|")
+        if (parts.size < 4 || parts[0] != "BTRJ") return null
+        val id = parts[1].trim().takeIf { it.isNotEmpty() } ?: return null
+        val name = parts[2].ifBlank { "Receiver Phone" }
+        val listenPort = parts[3].toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_STREAM_OUT_PORT
+        val joinedMulticast = parts.getOrNull(4)?.trim() == "1"
+        return ParsedJoin(
+            clientId = id,
+            clientName = name,
+            listenPort = listenPort,
+            joinedMulticast = joinedMulticast
+        )
     }
 
     fun buildLeaveMessage(clientId: String): ByteArray {
-        return "BTRL|$clientId".toByteArray(StandardCharsets.UTF_8)
+        val safeId = clientId.replace("|", "").take(24)
+        return "BTRL|$safeId".toByteArray(StandardCharsets.UTF_8)
     }
 }

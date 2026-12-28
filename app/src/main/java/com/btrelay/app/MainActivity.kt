@@ -187,7 +187,7 @@ private fun BtRelayRoot(controller: RelayController) {
                 onGainChange = controller::setGain,
                 onToggleMute = controller::toggleMute,
                 onStartRelay = controller::startHostRelay,
-                onStopAll = controller::stopAll,
+                onStopAll = { controller.stopAll() },
                 onOpenAudioSharing = controller::openAudioSharingSettings,
                 modifier = contentModifier
             )
@@ -210,7 +210,7 @@ private fun BtRelayRoot(controller: RelayController) {
                 onTargetIpChange = controller::updateReceiverTargetIp,
                 onConnectHost = controller::connectAsReceiver,
                 onConnectManual = { controller.connectAsReceiver(state.receiverTargetIp) },
-                onDisconnect = controller::stopAll,
+                onDisconnect = { controller.stopAll() },
                 modifier = contentModifier
             )
             3 -> SystemScreen(

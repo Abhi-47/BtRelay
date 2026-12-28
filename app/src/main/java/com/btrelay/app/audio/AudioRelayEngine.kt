@@ -39,19 +39,49 @@ class AudioRelayEngine(
     private val onClientsChanged: (List<WifiReceiverClient>) -> Unit,
     private val onError: (String) -> Unit
 ) {
+    /**
+     * Thread-safe client record so stats/packet updates never overwrite concurrent mute toggles
+     * or keepalive timestamps, and InetAddress is cached once instead of resolved per packet.
+     */
+    private class ClientEntry(
+        val id: String,
+        val name: String,
+        val address: String,
+        val inetAddress: InetAddress,
+        val port: Int,
+        @Volatile var joinedMulticast: Boolean,
+        @Volatile var lastSeenMs: Long,
+        @Volatile var muted: Boolean = false,
+        val packetsSent: AtomicLong = AtomicLong(0L)
+    ) {
+        fun toSnapshot(): WifiReceiverClient = WifiReceiverClient(
+            id = id,
+            name = name,
+            address = address,
+            port = port,
+            lastSeenMs = lastSeenMs,
+            packetsSent = packetsSent.get(),
+            muted = muted
+        )
+    }
+
     private val tag = "AudioRelayEngine"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val localPlayer = LocalOutputPlayer()
-    private val clients = ConcurrentHashMap<String, WifiReceiverClient>()
+    private val clients = ConcurrentHashMap<String, ClientEntry>()
     private val sequence = AtomicInteger(0)
     private val packetsIn = AtomicLong(0)
     private val packetsOut = AtomicLong(0)
     private val bytesInWindow = AtomicLong(0)
 
+    // Preallocated TX buffer reused strictly inside the single audio capture coroutine.
+    private val txPacketBuf = ByteArray(AudioProtocol.HEADER_SIZE + AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+
     private var captureJob: Job? = null
     private var controlJob: Job? = null
     private var beaconJob: Job? = null
     private var statsJob: Job? = null
+    private var socketInitJob: Job? = null
 
     @Volatile private var inputSocket: DatagramSocket? = null
     @Volatile private var controlSocket: DatagramSocket? = null
@@ -70,13 +100,8 @@ class AudioRelayEngine(
     @Volatile private var statusMessage: String = "Ready"
     @Volatile private var isRunning: Boolean = false
 
-    private val multicastGroup: InetAddress by lazy {
-        InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
-    }
-
-    private val broadcastAddress: InetAddress by lazy {
-        InetAddress.getByName("255.255.255.255")
-    }
+    @Volatile private var multicastGroup: InetAddress? = null
+    @Volatile private var broadcastAddress: InetAddress? = null
 
     fun getAvailableInputDevices(): List<AudioInputDeviceInfo> {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return emptyList()
@@ -120,50 +145,67 @@ class AudioRelayEngine(
         activeInputLabel = inputSource.shortLabel
         statusMessage = "Starting ${inputSource.label}..."
 
-        localPlayer.start(AudioProtocol.SAMPLE_RATE, latencyPreset)
-        try {
-            txSocket = DatagramSocket().apply { broadcast = true }
-            multicastTxSocket = MulticastSocket().apply { timeToLive = 2 }
-        } catch (e: Exception) {
-            Log.w(tag, "Unable to open TX sockets: ${e.message}")
-        }
+        // Open TX/multicast sockets off the main thread to avoid NetworkOnMainThreadException.
+        socketInitJob = scope.launch {
+            try {
+                multicastGroup = InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
+                broadcastAddress = InetAddress.getByName("255.255.255.255")
+                txSocket = DatagramSocket().apply { broadcast = true }
+                multicastTxSocket = MulticastSocket().apply { timeToLive = 2 }
+            } catch (e: Exception) {
+                val msg = "Unable to open Wi-Fi broadcast sockets: ${e.message}"
+                Log.w(tag, msg)
+                onError(msg)
+            }
 
-        controlJob = scope.launch { runControlServer() }
-        beaconJob = scope.launch { runDiscoveryBeaconLoop(inputSource.shortLabel) }
-        statsJob = scope.launch { runStatsReporter() }
+            if (!isRunning) return@launch
 
-        captureJob = scope.launch {
-            when (inputSource) {
-                InputSource.WIFI_UDP -> runUdpInputLoop(udpInputPort)
-                InputSource.USB_OR_MIC -> runAudioRecordLoop(selectedAudioInputId, latencyPreset, preferBtA2dp = false)
-                InputSource.BT_A2DP_SINK -> {
-                    val hasBtA2dpInput = findBtA2dpInputDevice() != null
-                    if (hasBtA2dpInput) {
-                        statusMessage = "Capturing from Bluetooth A2DP Sink input"
-                        runAudioRecordLoop(findBtA2dpInputDevice()?.id, latencyPreset, preferBtA2dp = true)
-                    } else if (a2dpSinkBound) {
-                        statusMessage = "A2DP Sink profile connected — audio plays via system route; check Audio Capture HAL if not visible as input"
-                        // Keep running so Wi-Fi/clients stay active while waiting for an input device.
-                        while (isActive && isRunning) {
-                            delay(500)
-                        }
-                    } else {
-                        val msg = "BT A2DP Sink is disabled on this ROM. Enable bluetooth.profile.a2dp.sink.enabled=true (Root/Custom ROM) or switch input to Wi-Fi / USB Audio."
-                        statusMessage = msg
-                        onError(msg)
-                        while (isActive && isRunning) {
-                            delay(500)
+            if (!localPlayer.start(AudioProtocol.SAMPLE_RATE, latencyPreset)) {
+                onError("Unable to initialize local audio playback (AudioTrack).")
+            }
+
+            controlJob = scope.launch { runControlServer() }
+            beaconJob = scope.launch { runDiscoveryBeaconLoop(inputSource.shortLabel) }
+            statsJob = scope.launch { runStatsReporter() }
+
+            captureJob = scope.launch {
+                when (inputSource) {
+                    InputSource.WIFI_UDP -> runUdpInputLoop(udpInputPort)
+                    InputSource.USB_OR_MIC -> runAudioRecordLoop(selectedAudioInputId, latencyPreset, preferBtA2dp = false)
+                    InputSource.BT_A2DP_SINK -> {
+                        val btA2dpDev = findBtA2dpInputDevice()
+                        if (btA2dpDev != null) {
+                            statusMessage = "Capturing from Bluetooth A2DP Sink input"
+                            runAudioRecordLoop(btA2dpDev.id, latencyPreset, preferBtA2dp = true)
+                        } else if (a2dpSinkBound) {
+                            statusMessage = "A2DP Sink connected — waiting for TYPE_BLUETOOTH_A2DP audio input (some ROMs route directly to speaker)"
+                            while (isActive && isRunning) {
+                                val lateDev = findBtA2dpInputDevice()
+                                if (lateDev != null) {
+                                    statusMessage = "Capturing from Bluetooth A2DP Sink input"
+                                    runAudioRecordLoop(lateDev.id, latencyPreset, preferBtA2dp = true)
+                                    break
+                                }
+                                delay(1000)
+                            }
+                        } else {
+                            val msg = "BT A2DP Sink is disabled on this ROM. Flash the Magisk module / enable bluetooth.profile.a2dp.sink.enabled=true and toggle BT OFF/ON, or switch input to Wi-Fi / USB Audio."
+                            statusMessage = msg
+                            onError(msg)
+                            while (isActive && isRunning) {
+                                delay(500)
+                            }
                         }
                     }
+                    InputSource.TEST_TONE -> runTestToneLoop()
                 }
-                InputSource.TEST_TONE -> runTestToneLoop()
             }
         }
     }
 
     fun setClientMuted(clientId: String, muted: Boolean) {
-        clients[clientId]?.let { existing ->
-            clients[clientId] = existing.copy(muted = muted)
+        clients[clientId]?.let { entry ->
+            entry.muted = muted
             emitClients()
         }
     }
@@ -176,10 +218,12 @@ class AudioRelayEngine(
 
     fun stop() {
         isRunning = false
+        socketInitJob?.cancel()
         captureJob?.cancel()
         controlJob?.cancel()
         beaconJob?.cancel()
         statsJob?.cancel()
+        socketInitJob = null
         captureJob = null
         controlJob = null
         beaconJob = null
@@ -268,27 +312,45 @@ class AudioRelayEngine(
             return
         }
 
-        val sampleRate = AudioProtocol.SAMPLE_RATE
-        val stereoMin = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val useStereo = stereoMin > 0
-        val channelMask = if (useStereo) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
-        val minSize = if (useStereo) stereoMin else AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
+        // Try 48 kHz first, fall back to 44.1 kHz for budget USB-C capture dongles.
+        val candidateRates = intArrayOf(AudioProtocol.SAMPLE_RATE, 44_100)
+        var chosenRate = AudioProtocol.SAMPLE_RATE
+        var useStereo = true
+        var minSize = -1
+
+        for (rate in candidateRates) {
+            val stereoMin = AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (stereoMin > 0) {
+                chosenRate = rate
+                useStereo = true
+                minSize = stereoMin
+                break
+            }
+            val monoMin = AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (monoMin > 0) {
+                chosenRate = rate
+                useStereo = false
+                minSize = monoMin
+                break
+            }
+        }
 
         if (minSize <= 0) {
-            val msg = "Device does not support 48 kHz PCM audio capture."
+            val msg = "Device does not support 48 kHz or 44.1 kHz PCM audio capture."
             statusMessage = msg
             onError(msg)
             return
         }
 
+        val channelMask = if (useStereo) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
         val source = if (preferBtA2dp) {
             MediaRecorder.AudioSource.DEFAULT
         } else {
@@ -296,23 +358,15 @@ class AudioRelayEngine(
                 ?: MediaRecorder.AudioSource.MIC
         }
 
+        val bufSize = (minSize * latencyPreset.bufferMultiplier)
+            .coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
+
         val record = try {
-            AudioRecord(
-                source,
-                sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT,
-                (minSize * latencyPreset.bufferMultiplier).coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
-            )
-        } catch (e: Exception) {
-            // Fallback to plain MIC source if UNPROCESSED fails on this vendor HAL.
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT,
-                (minSize * latencyPreset.bufferMultiplier).coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
-            )
+            AudioRecord(source, chosenRate, channelMask, AudioFormat.ENCODING_PCM_16BIT, bufSize)
+                .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+                ?: AudioRecord(MediaRecorder.AudioSource.MIC, chosenRate, channelMask, AudioFormat.ENCODING_PCM_16BIT, bufSize)
+        } catch (_: Exception) {
+            AudioRecord(MediaRecorder.AudioSource.MIC, chosenRate, channelMask, AudioFormat.ENCODING_PCM_16BIT, bufSize)
         }
 
         if (record.state != AudioRecord.STATE_INITIALIZED) {
@@ -328,12 +382,12 @@ class AudioRelayEngine(
             val target = am?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull { it.id == preferredDeviceId }
             if (target != null) {
                 record.setPreferredDevice(target)
-                statusMessage = "Capturing from ${target.productName ?: "external input"}"
+                statusMessage = "Capturing ${chosenRate / 1000.0} kHz from ${target.productName ?: "external input"}"
             } else {
-                statusMessage = "Capturing from default audio input"
+                statusMessage = "Capturing ${chosenRate / 1000.0} kHz from default audio input"
             }
         } else {
-            statusMessage = "Capturing from default audio input"
+            statusMessage = "Capturing ${chosenRate / 1000.0} kHz from default audio input"
         }
 
         audioRecord = record
@@ -351,10 +405,9 @@ class AudioRelayEngine(
                         val aligned = read - (read % 4)
                         if (aligned > 0) {
                             bytesInWindow.addAndGet(aligned.toLong())
-                            processAndFanOut(readBuf, aligned, sampleRate)
+                            processAndFanOut(readBuf, aligned, chosenRate)
                         }
                     } else {
-                        // Duplicate mono sample to L+R so receivers always get consistent stereo PCM.
                         val samples = read / 2
                         var outIdx = 0
                         for (i in 0 until samples) {
@@ -368,7 +421,7 @@ class AudioRelayEngine(
                         }
                         if (outIdx > 0) {
                             bytesInWindow.addAndGet(outIdx.toLong())
-                            processAndFanOut(stereoOut, outIdx, sampleRate)
+                            processAndFanOut(stereoOut, outIdx, chosenRate)
                         }
                     }
                 } else if (read < 0) {
@@ -423,8 +476,8 @@ class AudioRelayEngine(
 
         val tx = txSocket
         val mcastTx = multicastTxSocket
+        val mcastGroup = multicastGroup
         var offset = 0
-        val packetBuf = ByteArray(AudioProtocol.HEADER_SIZE + AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
 
         while (offset < length) {
             val chunkLen = (length - offset).coerceAtMost(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
@@ -432,26 +485,43 @@ class AudioRelayEngine(
             if (alignedChunk <= 0) break
 
             val seq = sequence.incrementAndGet()
-            val encodedLen = AudioProtocol.encodeAudioPacket(seq, pcm, offset, alignedChunk, isMuted, packetBuf)
+            val encodedLen = AudioProtocol.encodeAudioPacket(
+                sequence = seq,
+                pcm = pcm,
+                offset = offset,
+                length = alignedChunk,
+                isMuted = isMuted,
+                outBuffer = txPacketBuf,
+                sampleRate = sampleRate
+            )
 
-            if (multicastEnabled && mcastTx != null) {
+            // Send multicast once when enabled; only unicast to clients that did NOT join multicast
+            // (prevents duplicate packets / 2x stutter playback on multicast-capable receivers!).
+            val sentMulticast = if (multicastEnabled && mcastTx != null && mcastGroup != null) {
                 try {
-                    val mPacket = DatagramPacket(packetBuf, encodedLen, multicastGroup, AudioProtocol.DEFAULT_STREAM_OUT_PORT)
+                    val mPacket = DatagramPacket(txPacketBuf, encodedLen, mcastGroup, AudioProtocol.DEFAULT_STREAM_OUT_PORT)
                     mcastTx.send(mPacket)
                     packetsOut.incrementAndGet()
+                    true
                 } catch (_: Exception) {
+                    false
                 }
+            } else {
+                false
             }
 
             if (tx != null && clients.isNotEmpty()) {
-                for ((id, client) in clients) {
+                for (client in clients.values) {
                     if (client.muted) continue
+                    if (sentMulticast && client.joinedMulticast) {
+                        client.packetsSent.incrementAndGet()
+                        continue
+                    }
                     try {
-                        val dest = InetAddress.getByName(client.address)
-                        val uPacket = DatagramPacket(packetBuf, encodedLen, dest, client.port)
+                        val uPacket = DatagramPacket(txPacketBuf, encodedLen, client.inetAddress, client.port)
                         tx.send(uPacket)
                         packetsOut.incrementAndGet()
-                        clients[id] = client.copy(packetsSent = client.packetsSent + 1)
+                        client.packetsSent.incrementAndGet()
                     } catch (_: Exception) {
                     }
                 }
@@ -473,28 +543,30 @@ class AudioRelayEngine(
             while (isRunning) {
                 socket.receive(pkt)
                 val msg = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8).trim()
-                val parts = msg.split("|")
-                when (parts.firstOrNull()) {
-                    "BTRJ" -> if (parts.size >= 4) {
-                        val id = parts[1]
-                        val name = parts[2].ifBlank { "Receiver Phone" }
-                        val listenPort = parts[3].toIntOrNull() ?: AudioProtocol.DEFAULT_STREAM_OUT_PORT
-                        val ip = pkt.address.hostAddress ?: continue
-                        val prev = clients[id]
-                        clients[id] = WifiReceiverClient(
-                            id = id,
-                            name = name,
+                if (msg.startsWith("BTRJ|")) {
+                    val parsed = AudioProtocol.parseJoinMessage(msg) ?: continue
+                    val addr = pkt.address ?: continue
+                    val ip = addr.hostAddress ?: continue
+                    val existing = clients[parsed.clientId]
+                    if (existing != null && existing.address == ip && existing.port == parsed.listenPort) {
+                        existing.lastSeenMs = System.currentTimeMillis()
+                        existing.joinedMulticast = parsed.joinedMulticast
+                    } else {
+                        clients[parsed.clientId] = ClientEntry(
+                            id = parsed.clientId,
+                            name = parsed.clientName,
                             address = ip,
-                            port = listenPort,
+                            inetAddress = addr,
+                            port = parsed.listenPort,
+                            joinedMulticast = parsed.joinedMulticast,
                             lastSeenMs = System.currentTimeMillis(),
-                            packetsSent = prev?.packetsSent ?: 0L,
-                            muted = prev?.muted ?: false
+                            muted = existing?.muted ?: false
                         )
-                        emitClients()
                     }
-                    "BTRL" -> if (parts.size >= 2) {
-                        removeClient(parts[1])
-                    }
+                    emitClients()
+                } else if (msg.startsWith("BTRL|")) {
+                    val id = msg.removePrefix("BTRL|").trim()
+                    if (id.isNotEmpty()) removeClient(id)
                 }
             }
         } catch (_: Exception) {
@@ -514,32 +586,35 @@ class AudioRelayEngine(
         )
         while (isRunning) {
             if (wifiBroadcastEnabled) {
-                try {
-                    txSocket?.send(
-                        DatagramPacket(
-                            beaconBytes,
-                            beaconBytes.size,
-                            broadcastAddress,
-                            AudioProtocol.DEFAULT_DISCOVERY_PORT
-                        )
-                    )
-                } catch (_: Exception) {
-                }
-                if (multicastEnabled) {
+                broadcastAddress?.let { bcast ->
                     try {
-                        multicastTxSocket?.send(
+                        txSocket?.send(
                             DatagramPacket(
                                 beaconBytes,
                                 beaconBytes.size,
-                                multicastGroup,
+                                bcast,
                                 AudioProtocol.DEFAULT_DISCOVERY_PORT
                             )
                         )
                     } catch (_: Exception) {
                     }
                 }
+                if (multicastEnabled) {
+                    multicastGroup?.let { group ->
+                        try {
+                            multicastTxSocket?.send(
+                                DatagramPacket(
+                                    beaconBytes,
+                                    beaconBytes.size,
+                                    group,
+                                    AudioProtocol.DEFAULT_DISCOVERY_PORT
+                                )
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
             }
-            // Prune stale clients that stopped sending keepalives (> 12s).
             val cutoff = System.currentTimeMillis() - 12_000L
             var removed = false
             val iterator = clients.entries.iterator()
@@ -589,6 +664,6 @@ class AudioRelayEngine(
     }
 
     private fun emitClients() {
-        onClientsChanged(clients.values.sortedBy { it.name.lowercase() })
+        onClientsChanged(clients.values.map { it.toSnapshot() }.sortedBy { it.name.lowercase() })
     }
 }

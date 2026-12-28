@@ -80,8 +80,9 @@ fun RelayScreen(
     modifier: Modifier = Modifier
 ) {
     val isRelaying = state.mode == RelayMode.HOST_RELAYING
-    val localBtCount = if (state.localOutputEnabled) state.btDevices.count { it.isConnected }.coerceAtLeast(1) else 0
-    val totalOutputs = localBtCount + if (state.wifiBroadcastEnabled) state.wifiClients.count { !it.muted } else 0
+    val localBtConnected = if (state.localOutputEnabled) state.btDevices.count { it.isConnected } else 0
+    val wifiActive = if (state.wifiBroadcastEnabled) state.wifiClients.count { !it.muted } else 0
+    val totalOutputs = localBtConnected + wifiActive
 
     Column(
         modifier = modifier
@@ -158,7 +159,7 @@ fun RelayScreen(
                 }
 
                 Button(
-                    onClick = if (isRelaying) onStopAll else onStartRelay,
+                    onClick = if (isRelaying) { { onStopAll() } } else onStartRelay,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp),

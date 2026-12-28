@@ -1,0 +1,97 @@
+package com.btrelay.app.audio
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AudioProtocolTest {
+
+    @Test
+    fun encodeAndDecodeBtr1RoundTrip48kAnd44k() {
+        val pcm = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET) { i -> (i % 127).toByte() }
+        val out = ByteArray(AudioProtocol.HEADER_SIZE + pcm.size)
+
+        val len48 = AudioProtocol.encodeAudioPacket(
+            sequence = 42,
+            pcm = pcm,
+            offset = 0,
+            length = pcm.size,
+            isMuted = true,
+            outBuffer = out,
+            sampleRate = 48_000,
+            channels = 2
+        )
+        assertEquals(AudioProtocol.HEADER_SIZE + pcm.size, len48)
+        val dec48 = AudioProtocol.decodeAudioPacket(out, len48)
+        assertNotNull(dec48)
+        assertEquals(42, dec48!!.sequence)
+        assertEquals(48_000, dec48.sampleRate)
+        assertEquals(2, dec48.channels)
+        assertTrue(dec48.isMuted)
+        assertArrayEquals(pcm, dec48.pcmBytes)
+
+        val len44 = AudioProtocol.encodeAudioPacket(
+            sequence = 7,
+            pcm = pcm,
+            offset = 0,
+            length = pcm.size,
+            isMuted = false,
+            outBuffer = out,
+            sampleRate = 44_100,
+            channels = 2
+        )
+        val dec44 = AudioProtocol.decodeAudioPacket(out, len44)
+        assertNotNull(dec44)
+        assertEquals(44_100, dec44!!.sampleRate)
+        assertFalse(dec44.isMuted)
+    }
+
+    @Test
+    fun decodeRawPcmFallbackAlignsToStereoFrame() {
+        val raw = ByteArray(103) { 0x11 } // 103 -> aligned down to 100 bytes
+        val decoded = AudioProtocol.decodeAudioPacket(raw, raw.size)
+        assertNotNull(decoded)
+        assertEquals(-1, decoded!!.sequence)
+        assertEquals(AudioProtocol.SAMPLE_RATE, decoded.sampleRate)
+        assertEquals(100, decoded.pcmLength)
+        assertFalse(decoded.isMuted)
+    }
+
+    @Test
+    fun discoveryBeaconRoundTripAndValidation() {
+        val beacon = AudioProtocol.buildDiscoveryBeacon(
+            hostName = "Moto|Edge 50 Pro",
+            streamPort = 5005,
+            controlPort = 5006,
+            inputLabel = "BT|Sink"
+        )
+        val parsed = AudioProtocol.parseDiscoveryBeacon(beacon, beacon.size)
+        assertNotNull(parsed)
+        assertEquals("Moto Edge 50 Pro", parsed!!.hostName)
+        assertEquals(5005, parsed.streamPort)
+        assertEquals(5006, parsed.controlPort)
+        assertEquals("BT Sink", parsed.inputLabel)
+
+        val bad = "BTRD|Host|99|5006|Test".toByteArray()
+        assertNull(AudioProtocol.parseDiscoveryBeacon(bad, bad.size))
+    }
+
+    @Test
+    fun joinMessageSupportsMulticastFlagAndLegacyFormat() {
+        val msg = String(AudioProtocol.buildJoinMessage("abc123", "Pixel", 5005, joinedMulticast = true))
+        val parsed = AudioProtocol.parseJoinMessage(msg)
+        assertNotNull(parsed)
+        assertEquals("abc123", parsed!!.clientId)
+        assertEquals("Pixel", parsed.clientName)
+        assertEquals(5005, parsed.listenPort)
+        assertTrue(parsed.joinedMulticast)
+
+        val legacy = AudioProtocol.parseJoinMessage("BTRJ|old1|Phone B|5005")
+        assertNotNull(legacy)
+        assertFalse(legacy!!.joinedMulticast)
+    }
+}

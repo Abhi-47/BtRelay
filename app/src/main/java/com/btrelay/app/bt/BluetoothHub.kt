@@ -93,9 +93,20 @@ class BluetoothHub(
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_STARTED -> onScanningChanged(true)
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> onScanningChanged(false)
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (btState == BluetoothAdapter.STATE_ON) {
+                        bindProfiles()
+                    } else if (btState == BluetoothAdapter.STATE_OFF || btState == BluetoothAdapter.STATE_TURNING_OFF) {
+                        a2dpProxy = null
+                        a2dpSinkProxy = null
+                        leAudioProxy = null
+                        onSinkProxyChanged(false)
+                    }
+                    refreshDevices()
+                }
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
-                BluetoothDevice.ACTION_BOND_STATE_CHANGED,
-                BluetoothAdapter.ACTION_STATE_CHANGED -> refreshDevices()
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> refreshDevices()
             }
         }
     }

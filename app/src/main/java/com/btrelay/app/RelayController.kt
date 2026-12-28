@@ -60,6 +60,7 @@ class RelayController(private val app: Application) {
     )
 
     private val wifiReceiver = WifiAudioReceiver(
+        context = app,
         onHostsChanged = { hosts ->
             _state.update { it.copy(discoveredHosts = hosts) }
         },
@@ -140,8 +141,12 @@ class RelayController(private val app: Application) {
     }
 
     fun setUdpInputPort(portText: String) {
-        val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: return
+        val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 } ?: return
+        val changed = _state.value.udpInputPort != port
         _state.update { it.copy(udpInputPort = port) }
+        if (changed && _state.value.mode == RelayMode.HOST_RELAYING && _state.value.selectedInput == InputSource.WIFI_UDP) {
+            startHostRelay()
+        }
     }
 
     fun setLocalOutputEnabled(enabled: Boolean) {
@@ -235,7 +240,7 @@ class RelayController(private val app: Application) {
         _state.update { it.copy(receiverTargetIp = ip) }
     }
 
-    fun stopAll() {
+    fun stopAll(fromService: Boolean = false) {
         relayEngine.stop()
         wifiReceiver.disconnect()
         _state.update {
@@ -244,7 +249,9 @@ class RelayController(private val app: Application) {
                 receiverConnectedHost = null
             )
         }
-        RelayForegroundService.stop(app)
+        if (!fromService) {
+            RelayForegroundService.stop(app)
+        }
     }
 
     fun setClientMuted(clientId: String, muted: Boolean) = relayEngine.setClientMuted(clientId, muted)
