@@ -254,7 +254,7 @@ class AudioRelayEngine(
     }
 
     @SuppressLint("MissingPermission")
-    private fun runAudioRecordLoop(
+    private suspend fun runAudioRecordLoop(
         preferredDeviceId: Int?,
         latencyPreset: LatencyPreset,
         preferBtA2dp: Boolean
