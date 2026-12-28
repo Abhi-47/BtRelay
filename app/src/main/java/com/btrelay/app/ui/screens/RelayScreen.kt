@@ -1,0 +1,397 @@
+package com.btrelay.app.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.btrelay.app.model.InputSource
+import com.btrelay.app.model.LatencyPreset
+import com.btrelay.app.model.RelayMode
+import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.ui.components.SectionHeader
+import com.btrelay.app.ui.components.SignalPipelineCard
+import com.btrelay.app.ui.components.StereoLevelMeter
+import com.btrelay.app.ui.theme.AccentAmber
+import com.btrelay.app.ui.theme.AccentCyan
+import com.btrelay.app.ui.theme.AccentRed
+import com.btrelay.app.ui.theme.BorderSubtle
+import com.btrelay.app.ui.theme.SurfaceDark
+import com.btrelay.app.ui.theme.SurfaceElevated
+import com.btrelay.app.ui.theme.TextMuted
+import com.btrelay.app.ui.theme.TextPrimary
+
+@Composable
+fun RelayScreen(
+    state: RelayUiState,
+    onSelectInput: (InputSource) -> Unit,
+    onSelectLatency: (LatencyPreset) -> Unit,
+    onSelectAudioInput: (Int) -> Unit,
+    onUdpPortChange: (String) -> Unit,
+    onToggleLocalOutput: (Boolean) -> Unit,
+    onToggleWifiBroadcast: (Boolean) -> Unit,
+    onToggleMulticast: (Boolean) -> Unit,
+    onGainChange: (Float) -> Unit,
+    onToggleMute: () -> Unit,
+    onStartRelay: () -> Unit,
+    onStopAll: () -> Unit,
+    onOpenAudioSharing: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isRelaying = state.mode == RelayMode.HOST_RELAYING
+    val localBtCount = if (state.localOutputEnabled) state.btDevices.count { it.isConnected }.coerceAtLeast(1) else 0
+    val totalOutputs = localBtCount + if (state.wifiBroadcastEnabled) state.wifiClients.count { !it.muted } else 0
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        SignalPipelineCard(
+            inputLabel = state.selectedInput.shortLabel,
+            isActive = isRelaying,
+            connectedOutputsCount = totalOutputs,
+            statusText = state.stats.statusMessage
+        )
+
+        // Primary Start / Stop CTA + Live VU Meter
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            border = BorderStroke(1.dp, BorderSubtle)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(18.dp))
+                        Text("Live Audio Monitor", style = MaterialTheme.typography.titleSmall, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(
+                        text = "${state.stats.bitrateKbps} kbps • ${state.stats.packetsOut} tx",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+
+                StereoLevelMeter(
+                    left = state.stats.leftLevel,
+                    right = state.stats.rightLevel,
+                    isMuted = state.isMuted
+                )
+
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(onClick = onToggleMute) {
+                        Icon(
+                            imageVector = if (state.isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Mute",
+                            tint = if (state.isMuted) AccentRed else TextPrimary
+                        )
+                    }
+                    Slider(
+                        value = state.gainPercent,
+                        onValueChange = onGainChange,
+                        valueRange = 0f..2f,
+                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(
+                            thumbColor = AccentCyan,
+                            activeTrackColor = AccentCyan,
+                            inactiveTrackColor = SurfaceElevated
+                        )
+                    )
+                    Text(
+                        text = "${(state.gainPercent * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextPrimary,
+                        modifier = Modifier.width(44.dp)
+                    )
+                }
+
+                Button(
+                    onClick = if (isRelaying) onStopAll else onStartRelay,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRelaying) AccentRed else AccentCyan
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (isRelaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isRelaying) "Stop Audio Relay" else "Start Relaying Audio",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // Input source selector
+        SectionHeader(
+            title = "1. TV / Audio Input Source",
+            subtitle = state.selectedInput.description
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            InputSource.entries.forEach { src ->
+                FilterChip(
+                    selected = state.selectedInput == src,
+                    onClick = { onSelectInput(src) },
+                    label = { Text(src.shortLabel, fontWeight = FontWeight.Medium) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AccentCyan.copy(alpha = 0.2f),
+                        selectedLabelColor = AccentCyan
+                    )
+                )
+            }
+        }
+
+        when (state.selectedInput) {
+            InputSource.WIFI_UDP -> {
+                var portText by remember(state.udpInputPort) { mutableStateOf(state.udpInputPort.toString()) }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Host IP: ${state.capabilities.localIpAddress}  •  UDP Port: ${state.udpInputPort}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AccentCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        OutlinedTextField(
+                            value = portText,
+                            onValueChange = {
+                                portText = it.filter(Char::isDigit).take(5)
+                                onUdpPortChange(portText)
+                            },
+                            label = { Text("UDP Input Port") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "Accepts raw 48 kHz 16-bit stereo PCM or BTR1 packets. Copy the TV/PC sender command from the System tab.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                }
+            }
+
+            InputSource.USB_OR_MIC -> {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Select Capture Device", style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                        if (state.availableAudioInputs.isEmpty()) {
+                            Text("No audio input devices found yet.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                state.availableAudioInputs.forEach { dev ->
+                                    FilterChip(
+                                        selected = state.selectedAudioInputId == dev.id,
+                                        onClick = { onSelectAudioInput(dev.id) },
+                                        label = { Text("${dev.name} (${dev.typeLabel})") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            InputSource.BT_A2DP_SINK -> {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                    border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (state.capabilities.a2dpSinkProxyBound) "A2DP Sink Profile Active" else "A2DP Sink Disabled on Current ROM",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (state.capabilities.a2dpSinkProxyBound) AccentCyan else AccentAmber,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "bluetooth.profile.a2dp.sink.enabled = ${state.capabilities.a2dpSinkProp}. " +
+                                "Stock Android blocks receiving stereo Bluetooth audio from a TV. " +
+                                "Use the System/Root tab to enable A2DP Sink on rooted/custom ROMs.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                }
+            }
+
+            InputSource.TEST_TONE -> Unit
+        }
+
+        // Output routing switches
+        SectionHeader(
+            title = "2. Output Routing (Multi-Device)",
+            subtitle = "Stream simultaneously to local Bluetooth & unlimited Wi-Fi companion phones"
+        )
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            border = BorderStroke(1.dp, BorderSubtle)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToggleRow(
+                    icon = Icons.Rounded.Bluetooth,
+                    title = "Local Bluetooth Output",
+                    subtitle = "Plays to this phone's active Bluetooth headset / Auracast / Dual Audio",
+                    checked = state.localOutputEnabled,
+                    onCheckedChange = onToggleLocalOutput
+                )
+                ToggleRow(
+                    icon = Icons.Rounded.Wifi,
+                    title = "Wi-Fi Multi-Receiver Broadcast",
+                    subtitle = "Broadcasts to ${state.wifiClients.size} connected BtRelay receiver phone(s)",
+                    checked = state.wifiBroadcastEnabled,
+                    onCheckedChange = onToggleWifiBroadcast
+                )
+                if (state.wifiBroadcastEnabled) {
+                    ToggleRow(
+                        icon = Icons.Rounded.GraphicEq,
+                        title = "LAN Multicast (239.255.42.99:5005)",
+                        subtitle = "Single stream for all receivers (disable if router drops multicast)",
+                        checked = state.multicastEnabled,
+                        onCheckedChange = onToggleMulticast
+                    )
+                }
+                Button(
+                    onClick = onOpenAudioSharing,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SurfaceElevated,
+                        contentColor = AccentCyan
+                    )
+                ) {
+                    Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Open Auracast / Audio Sharing Settings")
+                }
+            }
+        }
+
+        // Latency preset
+        SectionHeader(title = "Buffer Latency")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            LatencyPreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = state.latencyPreset == preset,
+                    onClick = { onSelectLatency(preset) },
+                    label = { Text(preset.label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AccentCyan.copy(alpha = 0.2f),
+                        selectedLabelColor = AccentCyan
+                    )
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = if (checked) AccentCyan else TextMuted, modifier = Modifier.size(20.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, color = TextPrimary, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

@@ -1,0 +1,23 @@
+# Gradle / Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local release outputs (published via GitHub Releases / Actions artifacts)
+dist/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# OS / Python
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

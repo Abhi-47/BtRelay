@@ -1,0 +1,11 @@
+# Standard AOSP Bluetooth profile flags for Motorola Edge 50 Pro (rooted)
+# Allows receiving TV/projector Bluetooth audio (A2DP Sink) and LE Audio/Auracast broadcasting.
+
+# Receive audio from E GATE Atom 4X projector over Classic Bluetooth
+bluetooth.profile.a2dp.sink.enabled=true
+bluetooth.profile.avrcp.controller.enabled=true
+
+# Enable LE Audio / Auracast multi-device broadcast stack
+bluetooth.profile.bap.broadcast.source.enabled=true
+bluetooth.profile.bap.broadcast.assist.enabled=true
+bluetooth.profile.bap.unicast.client.enabled=true

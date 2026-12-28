@@ -1,0 +1,6 @@
+id=btrelay_edge50pro
+name=BtRelay Bluetooth Enabler (Edge 50 Pro)
+version=v1.0.0
+versionCode=1
+author=BtRelay
+description=Enables A2DP Sink, AVRCP Controller, and LE Audio/Auracast broadcast profile properties on rooted Motorola Edge 50 Pro (Snapdragon 7 Gen 3) and installs privileged permission XML for BtRelay.

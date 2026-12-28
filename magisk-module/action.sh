@@ -1,0 +1,26 @@
+#!/system/bin/sh
+# Runs when tapping the "Action" button in Magisk / KernelSU / APatch
+
+echo "=== BtRelay Bluetooth Profile Check ==="
+echo "Device: $(getprop ro.product.model) ($(getprop ro.product.device))"
+echo "Android: $(getprop ro.build.version.release) (API $(getprop ro.build.version.sdk))"
+echo ""
+echo "[Active Bluetooth Properties]"
+echo "a2dp.sink:            $(getprop bluetooth.profile.a2dp.sink.enabled)"
+echo "avrcp.controller:     $(getprop bluetooth.profile.avrcp.controller.enabled)"
+echo "bap.broadcast.source: $(getprop bluetooth.profile.bap.broadcast.source.enabled)"
+echo "bap.broadcast.assist: $(getprop bluetooth.profile.bap.broadcast.assist.enabled)"
+echo "bap.unicast.client:   $(getprop bluetooth.profile.bap.unicast.client.enabled)"
+echo ""
+echo "[BtRelay Install Status]"
+if pm path com.btrelay.app >/dev/null 2>&1; then
+    pm path com.btrelay.app
+    dumpsys package com.btrelay.app | grep -m1 "BLUETOOTH_PRIVILEGED" || echo "BLUETOOTH_PRIVILEGED: not granted (flash with bundled APK to install as priv-app)"
+else
+    echo "com.btrelay.app is not installed yet."
+fi
+echo ""
+echo "[All matching bluetooth.profile.* props]"
+getprop | grep -iE 'bluetooth\.profile\.(a2dp|avrcp|bap)' | sort
+echo ""
+echo "Log saved at /data/local/tmp/btrelay_magisk.log"

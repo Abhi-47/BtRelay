@@ -1,0 +1,39 @@
+# BtRelay Magisk / KernelSU Module — Motorola Edge 50 Pro
+
+Enables the AOSP Bluetooth profile flags needed for **E GATE Atom 4X → Rooted Motorola Edge 50 Pro → Multiple Bluetooth devices** and prepares privileged permission XML for `com.btrelay.app`.
+
+## What It Enables (`system.prop`)
+- `bluetooth.profile.a2dp.sink.enabled=true` — receive stereo Bluetooth audio from the Atom 4X projector
+- `bluetooth.profile.avrcp.controller.enabled=true` — AVRCP media control from the sink side
+- `bluetooth.profile.bap.broadcast.source.enabled=true` — LE Audio / **Auracast** broadcast source (supported by Snapdragon 7 Gen 3)
+- `bluetooth.profile.bap.broadcast.assist.enabled=true` — Auracast Broadcast Assistant (BASS)
+- `bluetooth.profile.bap.unicast.client.enabled=true` — LE Audio unicast client
+- `system/etc/permissions/privapp-permissions-btrelay.xml` — allowlists `BLUETOOTH_PRIVILEGED` when `BtRelay.apk` is installed as a priv-app
+
+## Flash Options
+
+### Option A: Props Only (Fastest — Test First!)
+1. Flash `dist/BtRelay-Edge50Pro-Magisk.zip` directly in **Magisk / KernelSU / APatch**.
+2. Reboot the Edge 50 Pro.
+3. Open Magisk/KernelSU and tap **Action** on the module (or inspect `/data/local/tmp/btrelay_magisk.log`) to confirm all 5 properties read `true`.
+4. Install `BtRelay.apk` normally, open **BtRelay → System**, and check:
+   - `A2DP Sink Proxy: Bound`
+   - `Auracast Broadcast Source: Supported`
+   - `Audio Sharing Settings: Present`
+
+### Option B: With `BtRelay` as Privileged System App (`BLUETOOTH_PRIVILEGED`)
+Needed only if you want BtRelay to call hidden `BluetoothA2dp.connect()` / `BluetoothA2dpSink.connect()` directly from inside the app:
+1. Build `BtRelay.apk` in Android Studio (*Build → Build APK(s)*).
+2. Copy the APK into the zip at:
+   `system/priv-app/BtRelay/BtRelay.apk`
+3. Re-flash the zip and reboot.
+4. Check **BtRelay → System** → `BLUETOOTH_PRIVILEGED: Granted (priv-app)`.
+
+## Pairing With E GATE Atom 4X
+1. On Edge 50 Pro: make sure Bluetooth is **ON** and discoverable (*Settings → Connected devices → Pair new device* screen open).
+2. On E GATE Atom 4X: open *Settings → Remotes & Accessories / Bluetooth* → pair with **Motorola Edge 50 Pro**.
+3. If the Atom 4X connects as **Media Audio** into the phone:
+   - Check **BtRelay → System** to confirm `A2DP Sink Proxy: Bound`.
+   - Use **Auracast / Share** (for multiple LE Audio earbuds) and/or **Wi-Fi Multi-Receiver** (for extra phones with classic Bluetooth headphones).
+
+> **Safety / Rollback:** This module only sets `system.prop` flags, adds one permission XML, and writes a boot diagnostic log — zero vendor/framework binaries modified. To undo completely, disable/remove the module in Magisk/KernelSU and reboot.

@@ -1,0 +1,289 @@
+package com.btrelay.app
+
+import android.app.Application
+import com.btrelay.app.audio.AudioProtocol
+import com.btrelay.app.audio.AudioRelayEngine
+import com.btrelay.app.audio.WifiAudioReceiver
+import com.btrelay.app.bt.BluetoothHub
+import com.btrelay.app.model.InputSource
+import com.btrelay.app.model.LatencyPreset
+import com.btrelay.app.model.RelayMode
+import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.service.RelayForegroundService
+import com.btrelay.app.system.RootShell
+import com.btrelay.app.system.SystemCapabilityInspector
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+class RelayController(private val app: Application) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inspector = SystemCapabilityInspector(app)
+
+    private val _state = MutableStateFlow(RelayUiState())
+    val state: StateFlow<RelayUiState> = _state.asStateFlow()
+
+    private val bluetoothHub = BluetoothHub(
+        context = app,
+        onDevicesUpdated = { devices ->
+            _state.update { it.copy(btDevices = devices) }
+        },
+        onScanningChanged = { scanning ->
+            _state.update { it.copy(isScanningBt = scanning) }
+        },
+        onSinkProxyChanged = { bound ->
+            _state.update { it.copy(capabilities = it.capabilities.copy(a2dpSinkProxyBound = bound)) }
+        },
+        onMessage = { msg ->
+            _state.update { it.copy(infoBanner = msg) }
+        }
+    )
+
+    private val relayEngine = AudioRelayEngine(
+        context = app,
+        onStats = { stats ->
+            _state.update { current ->
+                if (current.mode == RelayMode.HOST_RELAYING) current.copy(stats = stats) else current
+            }
+        },
+        onClientsChanged = { clients ->
+            _state.update { it.copy(wifiClients = clients) }
+        },
+        onError = { err ->
+            _state.update { it.copy(lastError = err) }
+        }
+    )
+
+    private val wifiReceiver = WifiAudioReceiver(
+        onHostsChanged = { hosts ->
+            _state.update { it.copy(discoveredHosts = hosts) }
+        },
+        onStats = { stats ->
+            _state.update { current ->
+                if (current.mode == RelayMode.RECEIVER_LISTENING) current.copy(stats = stats) else current
+            }
+        },
+        onError = { err ->
+            _state.update { it.copy(lastError = err) }
+        }
+    )
+
+    fun initialize() {
+        bluetoothHub.start()
+        refreshAudioInputs()
+        refreshCapabilities()
+        wifiReceiver.startHostDiscovery()
+    }
+
+    fun shutdown() {
+        stopAll()
+        wifiReceiver.stopHostDiscovery()
+        bluetoothHub.stop()
+    }
+
+    fun refreshCapabilities() {
+        scope.launch {
+            val caps = inspector.inspect(
+                adapter = bluetoothHub.adapter,
+                a2dpSinkProxyBound = bluetoothHub.isSinkProxyBound(),
+                checkRoot = true
+            )
+            _state.update { it.copy(capabilities = caps) }
+        }
+    }
+
+    fun refreshAudioInputs() {
+        val inputs = relayEngine.getAvailableInputDevices()
+        _state.update { current ->
+            val selected = current.selectedAudioInputId
+                ?.takeIf { id -> inputs.any { it.id == id } }
+                ?: inputs.firstOrNull { it.isExternal }?.id
+                ?: inputs.firstOrNull()?.id
+            current.copy(availableAudioInputs = inputs, selectedAudioInputId = selected)
+        }
+    }
+
+    fun onPermissionsUpdated() {
+        bluetoothHub.bindProfiles()
+        bluetoothHub.refreshDevices()
+        refreshAudioInputs()
+        refreshCapabilities()
+    }
+
+    fun selectInput(source: InputSource) {
+        _state.update { it.copy(selectedInput = source, lastError = null) }
+        if (source == InputSource.USB_OR_MIC) {
+            refreshAudioInputs()
+        }
+        if (_state.value.mode == RelayMode.HOST_RELAYING) {
+            startHostRelay()
+        }
+    }
+
+    fun selectLatency(preset: LatencyPreset) {
+        _state.update { it.copy(latencyPreset = preset) }
+        if (_state.value.mode == RelayMode.HOST_RELAYING) {
+            startHostRelay()
+        }
+    }
+
+    fun selectAudioInputDevice(id: Int) {
+        _state.update { it.copy(selectedAudioInputId = id) }
+        if (_state.value.mode == RelayMode.HOST_RELAYING && _state.value.selectedInput == InputSource.USB_OR_MIC) {
+            startHostRelay()
+        }
+    }
+
+    fun setUdpInputPort(portText: String) {
+        val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: return
+        _state.update { it.copy(udpInputPort = port) }
+    }
+
+    fun setLocalOutputEnabled(enabled: Boolean) {
+        relayEngine.localOutputEnabled = enabled
+        _state.update { it.copy(localOutputEnabled = enabled) }
+    }
+
+    fun setWifiBroadcastEnabled(enabled: Boolean) {
+        relayEngine.wifiBroadcastEnabled = enabled
+        _state.update { it.copy(wifiBroadcastEnabled = enabled) }
+    }
+
+    fun setMulticastEnabled(enabled: Boolean) {
+        relayEngine.multicastEnabled = enabled
+        _state.update { it.copy(multicastEnabled = enabled) }
+    }
+
+    fun setGain(gain: Float) {
+        val clamped = gain.coerceIn(0f, 2.0f)
+        relayEngine.gain = clamped
+        wifiReceiver.gain = clamped
+        _state.update { it.copy(gainPercent = clamped) }
+    }
+
+    fun toggleMute() {
+        val next = !_state.value.isMuted
+        relayEngine.isMuted = next
+        wifiReceiver.isMuted = next
+        _state.update { it.copy(isMuted = next) }
+    }
+
+    fun startHostRelay() {
+        val current = _state.value
+        wifiReceiver.disconnect()
+        relayEngine.localOutputEnabled = current.localOutputEnabled
+        relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
+        relayEngine.multicastEnabled = current.multicastEnabled
+        relayEngine.gain = current.gainPercent
+        relayEngine.isMuted = current.isMuted
+
+        relayEngine.start(
+            inputSource = current.selectedInput,
+            udpInputPort = current.udpInputPort,
+            latencyPreset = current.latencyPreset,
+            selectedAudioInputId = current.selectedAudioInputId,
+            a2dpSinkBound = bluetoothHub.isSinkProxyBound()
+        )
+        _state.update {
+            it.copy(
+                mode = RelayMode.HOST_RELAYING,
+                receiverConnectedHost = null,
+                lastError = null
+            )
+        }
+        RelayForegroundService.start(
+            context = app,
+            title = "BtRelay Host Active",
+            text = "Relaying ${current.selectedInput.shortLabel} to local BT & Wi-Fi receivers",
+            needsMic = current.selectedInput.requiresMicPermission
+        )
+    }
+
+    fun connectAsReceiver(hostIp: String, streamPort: Int = AudioProtocol.DEFAULT_STREAM_OUT_PORT, controlPort: Int = AudioProtocol.DEFAULT_CONTROL_PORT) {
+        val trimmed = hostIp.trim()
+        if (trimmed.isEmpty()) {
+            _state.update { it.copy(lastError = "Enter or tap a discovered Host IP first.") }
+            return
+        }
+        relayEngine.stop()
+        wifiReceiver.gain = _state.value.gainPercent
+        wifiReceiver.isMuted = _state.value.isMuted
+        wifiReceiver.connect(trimmed, streamPort, controlPort, _state.value.latencyPreset)
+        _state.update {
+            it.copy(
+                mode = RelayMode.RECEIVER_LISTENING,
+                receiverTargetIp = trimmed,
+                receiverTargetPort = streamPort,
+                receiverConnectedHost = trimmed,
+                lastError = null
+            )
+        }
+        RelayForegroundService.start(
+            context = app,
+            title = "BtRelay Receiver Active",
+            text = "Playing audio from $trimmed to local Bluetooth",
+            needsMic = false
+        )
+    }
+
+    fun updateReceiverTargetIp(ip: String) {
+        _state.update { it.copy(receiverTargetIp = ip) }
+    }
+
+    fun stopAll() {
+        relayEngine.stop()
+        wifiReceiver.disconnect()
+        _state.update {
+            it.copy(
+                mode = RelayMode.IDLE,
+                receiverConnectedHost = null
+            )
+        }
+        RelayForegroundService.stop(app)
+    }
+
+    fun setClientMuted(clientId: String, muted: Boolean) = relayEngine.setClientMuted(clientId, muted)
+    fun kickClient(clientId: String) = relayEngine.removeClient(clientId)
+
+    fun startBtScan() = bluetoothHub.startScan()
+    fun stopBtScan() = bluetoothHub.stopScan()
+    fun refreshBtDevices() = bluetoothHub.refreshDevices()
+    fun connectBtDevice(address: String) = bluetoothHub.tryConnectAudioDevice(address)
+    fun connectBtA2dpSink(address: String) = bluetoothHub.tryConnectA2dpSink(address)
+    fun openBluetoothSettings() = bluetoothHub.openBluetoothSettings()
+    fun openAudioSharingSettings() = bluetoothHub.openAudioSharingSettings()
+    fun openDualAudioSettings() = bluetoothHub.openDualAudioSettings()
+
+    fun runRootCommand(command: String, description: String) {
+        _state.update { it.copy(isBusyRootCommand = true, lastRootOutput = "Running: $description...") }
+        scope.launch {
+            val res = RootShell.execRoot(command)
+            val output = if (res.isSuccess) {
+                res.output.ifBlank { "$description completed (exit 0)." }
+            } else {
+                "Failed (exit ${res.exitCode}): ${res.output}"
+            }
+            val caps = inspector.inspect(
+                adapter = bluetoothHub.adapter,
+                a2dpSinkProxyBound = bluetoothHub.isSinkProxyBound(),
+                checkRoot = true
+            )
+            _state.update {
+                it.copy(
+                    isBusyRootCommand = false,
+                    lastRootOutput = output,
+                    capabilities = caps
+                )
+            }
+        }
+    }
+
+    fun showInfo(message: String) = _state.update { it.copy(infoBanner = message) }
+    fun clearError() = _state.update { it.copy(lastError = null) }
+    fun clearInfo() = _state.update { it.copy(infoBanner = null) }
+}

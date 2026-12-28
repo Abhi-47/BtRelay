@@ -1,0 +1,172 @@
+package com.btrelay.app.audio
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+
+/**
+ * Wire protocol for BtRelay low-latency LAN audio distribution.
+ *
+ * Audio packet ("BTR1" header, 12 bytes + PCM16LE stereo payload):
+ *   0..3   ASCII "BTR1"
+ *   4..7   uint32 sequence number (big-endian)
+ *   8..9   uint16 sample rate / 10 (e.g., 4800 => 48000 Hz)
+ *   10     uint8 channels (2 = stereo)
+ *   11     uint8 flags (bit 0 = muted)
+ *   12..N  interleaved signed 16-bit little-endian PCM samples
+ *
+ * Incoming TV/PC UDP streams may either use BTR1 headers OR raw PCM16LE stereo bytes
+ * (so standard ffmpeg output works without a custom wrapper).
+ *
+ * Discovery beacon (UDP broadcast/multicast on DISCOVERY_PORT):
+ *   "BTRD|<hostName>|<streamPort>|<controlPort>|<inputLabel>"
+ *
+ * Control message from receiver -> host (UDP on CONTROL_PORT):
+ *   "BTRJ|<clientId>|<clientName>|<listenPort>"   (join / keepalive)
+ *   "BTRL|<clientId>"                              (leave)
+ */
+object AudioProtocol {
+    const val SAMPLE_RATE = 48_000
+    const val CHANNELS = 2
+    const val BYTES_PER_SAMPLE = 2
+    const val FRAME_BYTES_PER_SAMPLE_PAIR = CHANNELS * BYTES_PER_SAMPLE // 4 bytes
+
+    // Default ports
+    const val DEFAULT_TV_INPUT_PORT = 5004
+    const val DEFAULT_STREAM_OUT_PORT = 5005
+    const val DEFAULT_CONTROL_PORT = 5006
+    const val DEFAULT_DISCOVERY_PORT = 5007
+    const val MULTICAST_GROUP = "239.255.42.99"
+
+    const val HEADER_SIZE = 12
+    val MAGIC_BYTES: ByteArray = byteArrayOf('B'.code.toByte(), 'T'.code.toByte(), 'R'.code.toByte(), '1'.code.toByte())
+
+    // 256 stereo frames = 1024 bytes (~5.33 ms at 48 kHz) — fits comfortably inside Ethernet/Wi-Fi MTU (1500 B).
+    const val FRAMES_PER_UDP_PACKET = 256
+    const val PAYLOAD_BYTES_PER_PACKET = FRAMES_PER_UDP_PACKET * FRAME_BYTES_PER_SAMPLE_PAIR // 1024 bytes
+
+    data class DecodedAudioPacket(
+        val sequence: Int,
+        val sampleRate: Int,
+        val channels: Int,
+        val isMuted: Boolean,
+        val pcmBytes: ByteArray,
+        val pcmLength: Int
+    )
+
+    fun encodeAudioPacket(
+        sequence: Int,
+        pcm: ByteArray,
+        offset: Int,
+        length: Int,
+        isMuted: Boolean,
+        outBuffer: ByteArray
+    ): Int {
+        require(outBuffer.size >= HEADER_SIZE + length) { "Output buffer too small" }
+        outBuffer[0] = MAGIC_BYTES[0]
+        outBuffer[1] = MAGIC_BYTES[1]
+        outBuffer[2] = MAGIC_BYTES[2]
+        outBuffer[3] = MAGIC_BYTES[3]
+
+        outBuffer[4] = ((sequence ushr 24) and 0xFF).toByte()
+        outBuffer[5] = ((sequence ushr 16) and 0xFF).toByte()
+        outBuffer[6] = ((sequence ushr 8) and 0xFF).toByte()
+        outBuffer[7] = (sequence and 0xFF).toByte()
+
+        val scaledRate = SAMPLE_RATE / 10
+        outBuffer[8] = ((scaledRate ushr 8) and 0xFF).toByte()
+        outBuffer[9] = (scaledRate and 0xFF).toByte()
+        outBuffer[10] = CHANNELS.toByte()
+        outBuffer[11] = if (isMuted) 1 else 0
+
+        System.arraycopy(pcm, offset, outBuffer, HEADER_SIZE, length)
+        return HEADER_SIZE + length
+    }
+
+    fun hasMagicHeader(data: ByteArray, length: Int): Boolean {
+        return length >= HEADER_SIZE &&
+            data[0] == MAGIC_BYTES[0] &&
+            data[1] == MAGIC_BYTES[1] &&
+            data[2] == MAGIC_BYTES[2] &&
+            data[3] == MAGIC_BYTES[3]
+    }
+
+    fun decodeAudioPacket(data: ByteArray, length: Int): DecodedAudioPacket? {
+        if (length <= 0) return null
+        return if (hasMagicHeader(data, length)) {
+            val payloadLen = length - HEADER_SIZE
+            if (payloadLen <= 0) return null
+            val bb = ByteBuffer.wrap(data, 4, 8).order(ByteOrder.BIG_ENDIAN)
+            val seq = bb.int
+            val sampleRate = (bb.short.toInt() and 0xFFFF) * 10
+            val channels = bb.get().toInt() and 0xFF
+            val flags = bb.get().toInt() and 0xFF
+            val payload = ByteArray(payloadLen)
+            System.arraycopy(data, HEADER_SIZE, payload, 0, payloadLen)
+            DecodedAudioPacket(
+                sequence = seq,
+                sampleRate = if (sampleRate in 8_000..192_000) sampleRate else SAMPLE_RATE,
+                channels = if (channels in 1..2) channels else CHANNELS,
+                isMuted = (flags and 1) != 0,
+                pcmBytes = payload,
+                pcmLength = payloadLen
+            )
+        } else {
+            // Raw PCM16LE stereo fallback (for direct ffmpeg / TV sender streams).
+            val alignedLen = length - (length % FRAME_BYTES_PER_SAMPLE_PAIR)
+            if (alignedLen <= 0) return null
+            val payload = ByteArray(alignedLen)
+            System.arraycopy(data, 0, payload, 0, alignedLen)
+            DecodedAudioPacket(
+                sequence = -1,
+                sampleRate = SAMPLE_RATE,
+                channels = CHANNELS,
+                isMuted = false,
+                pcmBytes = payload,
+                pcmLength = alignedLen
+            )
+        }
+    }
+
+    fun buildDiscoveryBeacon(
+        hostName: String,
+        streamPort: Int,
+        controlPort: Int,
+        inputLabel: String
+    ): ByteArray {
+        val safeHost = hostName.replace("|", " ").take(32)
+        val safeInput = inputLabel.replace("|", " ").take(24)
+        return "BTRD|$safeHost|$streamPort|$controlPort|$safeInput"
+            .toByteArray(StandardCharsets.UTF_8)
+    }
+
+    data class ParsedBeacon(
+        val hostName: String,
+        val streamPort: Int,
+        val controlPort: Int,
+        val inputLabel: String
+    )
+
+    fun parseDiscoveryBeacon(data: ByteArray, length: Int): ParsedBeacon? {
+        val text = String(data, 0, length, StandardCharsets.UTF_8).trim()
+        val parts = text.split("|")
+        if (parts.size < 5 || parts[0] != "BTRD") return null
+        val streamPort = parts[2].toIntOrNull() ?: return null
+        val controlPort = parts[3].toIntOrNull() ?: return null
+        return ParsedBeacon(
+            hostName = parts[1].ifBlank { "BtRelay Host" },
+            streamPort = streamPort,
+            controlPort = controlPort,
+            inputLabel = parts[4].ifBlank { "Audio" }
+        )
+    }
+
+    fun buildJoinMessage(clientId: String, clientName: String, listenPort: Int): ByteArray {
+        val safeName = clientName.replace("|", " ").take(28)
+        return "BTRJ|$clientId|$safeName|$listenPort".toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun buildLeaveMessage(clientId: String): ByteArray {
+        return "BTRL|$clientId".toByteArray(StandardCharsets.UTF_8)
+    }
+}

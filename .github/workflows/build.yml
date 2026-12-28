@@ -1,0 +1,89 @@
+name: Build BtRelay APK & Magisk Module
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Copy standalone APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/BtRelay.apk
+
+      - name: Package Magisk Module (Props Only + Bundled priv-app)
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+
+          mod_dir = "magisk-module"
+
+          def build_zip(out_path, include_apk=False):
+              with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                  for root, _, files in os.walk(mod_dir):
+                      for fname in sorted(files):
+                          full = os.path.join(root, fname)
+                          rel = os.path.relpath(full, mod_dir).replace(os.sep, "/")
+                          raw = open(full, "rb").read()
+                          if fname.endswith((".sh", ".prop", ".xml", ".md")) or fname in ("update-binary", "updater-script"):
+                              raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                          zi = zipfile.ZipInfo(rel)
+                          zi.create_system = 3
+                          is_exec = fname.endswith(".sh") or fname == "update-binary"
+                          zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
+                          zf.writestr(zi, raw, compress_type=zipfile.ZIP_DEFLATED)
+                  if include_apk:
+                      apk_bytes = open("dist/BtRelay.apk", "rb").read()
+                      zi = zipfile.ZipInfo("system/priv-app/BtRelay/BtRelay.apk")
+                      zi.create_system = 3
+                      zi.external_attr = 0o100644 << 16
+                      zf.writestr(zi, apk_bytes, compress_type=zipfile.ZIP_DEFLATED)
+              print(f"Built {out_path} ({os.path.getsize(out_path)} bytes)")
+
+          build_zip("dist/BtRelay-Edge50Pro-Magisk.zip", include_apk=False)
+          build_zip("dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip", include_apk=True)
+          PY
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BtRelay-Android-And-Magisk
+          path: |
+            dist/BtRelay.apk
+            dist/BtRelay-Edge50Pro-Magisk.zip
+            dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip
+
+      - name: Create/Update GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/BtRelay.apk
+            dist/BtRelay-Edge50Pro-Magisk.zip
+            dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip
