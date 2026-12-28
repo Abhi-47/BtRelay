@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "BtRelay"
 include(":app")
+include(":sender")

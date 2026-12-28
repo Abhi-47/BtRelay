@@ -100,6 +100,7 @@ object RootShell {
     fun buildRestoreNormalBtModeCommand(): String {
         return RESETPROP_SETUP +
             "if [ -n \"\$RP\" ]; then " +
+            "\$RP -n persist.bluetooth.a2dp_offload.disabled false; " +
             "\$RP -n bluetooth.profile.a2dp.sink.enabled false; " +
             "\$RP -n bluetooth.profile.avrcp.controller.enabled false; " +
             "\$RP -n bluetooth.profile.a2dp.source.enabled true; " +
@@ -115,6 +116,7 @@ object RootShell {
             "\$RP -n bluetooth.profile.bap.unicast.client.enabled true; " +
             "\$RP -n bluetooth.device.class_of_device 90,2,12; " +
             "else " +
+            "setprop persist.bluetooth.a2dp_offload.disabled false; " +
             "setprop bluetooth.profile.a2dp.sink.enabled false; " +
             "setprop bluetooth.profile.avrcp.controller.enabled false; " +
             "setprop bluetooth.profile.a2dp.source.enabled true; " +
@@ -131,7 +133,7 @@ object RootShell {
             "setprop bluetooth.device.class_of_device 90,2,12; " +
             "fi; " +
             RESTART_BT +
-            "echo \"Normal Phone Mode restored: a2dp.sink=\$(getprop bluetooth.profile.a2dp.sink.enabled), a2dp.source=\$(getprop bluetooth.profile.a2dp.source.enabled), hfp.ag=\$(getprop bluetooth.profile.hfp.ag.enabled), CoD=\$(getprop bluetooth.device.class_of_device)\""
+            "echo \"Normal Phone Mode restored: offload_disabled=\$(getprop persist.bluetooth.a2dp_offload.disabled), a2dp.sink=\$(getprop bluetooth.profile.a2dp.sink.enabled), a2dp.source=\$(getprop bluetooth.profile.a2dp.source.enabled), CoD=\$(getprop bluetooth.device.class_of_device)\""
     }
 
     fun buildEnableA2dpSinkCommand(): String {

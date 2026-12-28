@@ -83,8 +83,10 @@ class AudioRelayEngine(
     private val packetsOut = AtomicLong(0)
     private val bytesInWindow = AtomicLong(0)
 
-    // Preallocated TX buffer reused strictly inside the single audio capture coroutine.
+    // Preallocated TX buffer & packet reused strictly inside the single audio capture coroutine
+    // to eliminate per-receiver GC allocations when streaming to 2+ devices.
     private val txPacketBuf = ByteArray(AudioProtocol.HEADER_SIZE + AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+    private val txDatagram = DatagramPacket(txPacketBuf, 0)
 
     private var captureJob: Job? = null
     private var controlJob: Job? = null
@@ -167,7 +169,8 @@ class AudioRelayEngine(
                 broadcastAddress = InetAddress.getByName("255.255.255.255")
                 txSocket = DatagramSocket().apply {
                     broadcast = true
-                    sendBufferSize = 64 * 1024
+                    // Compact send buffer prevents stale audio backlog across 2+ receivers.
+                    sendBufferSize = 32 * 1024
                     // DSCP EF (0xB8) places audio in Wi-Fi WMM Voice queue for lower jitter/lag.
                     runCatching { trafficClass = 0xB8 }
                 }
@@ -707,8 +710,10 @@ class AudioRelayEngine(
             // that filter multicast or when IGMP snooping breaks).
             val sentMulticast = if (multicastEnabled && mcastTx != null && mcastGroup != null) {
                 try {
-                    val mPacket = DatagramPacket(txPacketBuf, encodedLen, mcastGroup, AudioProtocol.DEFAULT_STREAM_OUT_PORT)
-                    mcastTx.send(mPacket)
+                    txDatagram.address = mcastGroup
+                    txDatagram.port = AudioProtocol.DEFAULT_STREAM_OUT_PORT
+                    txDatagram.length = encodedLen
+                    mcastTx.send(txDatagram)
                     packetsOut.incrementAndGet()
                     true
                 } catch (_: Exception) {
@@ -728,8 +733,10 @@ class AudioRelayEngine(
                         continue
                     }
                     try {
-                        val uPacket = DatagramPacket(txPacketBuf, encodedLen, client.inetAddress, client.port)
-                        tx.send(uPacket)
+                        txDatagram.address = client.inetAddress
+                        txDatagram.port = client.port
+                        txDatagram.length = encodedLen
+                        tx.send(txDatagram)
                         packetsOut.incrementAndGet()
                         client.packetsSent.incrementAndGet()
                     } catch (_: Exception) {

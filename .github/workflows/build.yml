@@ -29,13 +29,14 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run Unit Tests & Build Debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+      - name: Run Unit Tests & Build Debug APKs
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :sender:assembleDebug --no-daemon
 
-      - name: Copy standalone APK
+      - name: Copy standalone APKs
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk dist/BtRelay.apk
+          cp sender/build/outputs/apk/debug/sender-debug.apk dist/BtRelay-ProjectorSender.apk
 
       - name: Package Magisk Module (Props Only + Bundled priv-app)
         run: |
@@ -82,6 +83,7 @@ jobs:
           name: BtRelay-Android-And-Magisk
           path: |
             dist/BtRelay.apk
+            dist/BtRelay-ProjectorSender.apk
             dist/BtRelay-Edge50Pro-Magisk.zip
             dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip
 
@@ -91,5 +93,6 @@ jobs:
         with:
           files: |
             dist/BtRelay.apk
+            dist/BtRelay-ProjectorSender.apk
             dist/BtRelay-Edge50Pro-Magisk.zip
             dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip

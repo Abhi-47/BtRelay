@@ -183,7 +183,7 @@ fun SystemScreen(
                 Button(
                     onClick = {
                         pendingAction = PendingRootAction(
-                            title = "Switch to TV Sink Mode (a2dp.sink=true, a2dp.source=false, CoD 36,4,24)",
+                            title = "TV Sink Mode (AOSP/non-Oplus ROMs only — crashes Oplus/OnePlus libbluetooth_jni.so)",
                             command = RootShell.buildEnableTvSinkOnlyCommand()
                         )
                     },
