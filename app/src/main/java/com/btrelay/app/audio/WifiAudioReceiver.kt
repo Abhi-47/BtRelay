@@ -3,6 +3,7 @@ package com.btrelay.app.audio
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Process
 import com.btrelay.app.model.AudioStats
 import com.btrelay.app.model.DiscoveredHost
 import com.btrelay.app.model.LatencyPreset
@@ -45,6 +46,7 @@ class WifiAudioReceiver(
 
     @Volatile private var discoveryMulticastLock: WifiManager.MulticastLock? = null
     @Volatile private var streamMulticastLock: WifiManager.MulticastLock? = null
+    @Volatile private var streamWifiLock: WifiManager.WifiLock? = null
     @Volatile private var discoverySocket: MulticastSocket? = null
     @Volatile private var streamSocket: DatagramSocket? = null
     @Volatile private var isReceiving: Boolean = false
@@ -143,6 +145,7 @@ class WifiAudioReceiver(
         bytesWindow.set(0)
         lastPacketMs = System.currentTimeMillis()
         acquireStreamMulticastLock()
+        acquireStreamWifiLock()
 
         streamJob = scope.launch {
             val hostAddr = try {
@@ -205,6 +208,7 @@ class WifiAudioReceiver(
         streamSocket = null
         localPlayer.stop()
         releaseStreamMulticastLock()
+        releaseStreamWifiLock()
 
         if (hostIp != null) {
             scope.launch {
@@ -228,7 +232,9 @@ class WifiAudioReceiver(
             val lanIf = NetworkUtils.findLanNetworkInterface()
             val socket = MulticastSocket(null).apply {
                 reuseAddress = true
-                receiveBufferSize = 256 * 1024
+                // Cap receive buffer at 64 KB (~340 ms) so Wi-Fi bursts never build multi-second lag.
+                receiveBufferSize = 64 * 1024
+                runCatching { trafficClass = 0xB8 }
                 bind(InetSocketAddress(listenPort))
             }
             val joined = try {
@@ -253,6 +259,7 @@ class WifiAudioReceiver(
 
     private fun runReceiveLoop() {
         val socket = streamSocket ?: return
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         try {
             val rxBuf = ByteArray(4096)
             val pkt = DatagramPacket(rxBuf, rxBuf.size)
@@ -260,10 +267,46 @@ class WifiAudioReceiver(
             while (isReceiving) {
                 pkt.length = rxBuf.size
                 socket.receive(pkt)
-                val decoded = AudioProtocol.decodeAudioPacket(pkt.data, pkt.length) ?: continue
+                val len = pkt.length
+                if (len <= 0) continue
+
+                // Zero-copy, zero-allocation header parse straight from rxBuf to avoid GC jitter.
+                val seq: Int
+                val sampleRate: Int
+                val remoteMuted: Boolean
+                val isMcastPkt: Boolean
+                val payloadOffset: Int
+                val payloadLen: Int
+
+                if (AudioProtocol.hasMagicHeader(rxBuf, len)) {
+                    val rawPayloadLen = len - AudioProtocol.HEADER_SIZE
+                    val aligned = rawPayloadLen - (rawPayloadLen % AudioProtocol.FRAME_BYTES_PER_SAMPLE_PAIR)
+                    if (aligned <= 0) continue
+                    seq = ((rxBuf[4].toInt() and 0xFF) shl 24) or
+                        ((rxBuf[5].toInt() and 0xFF) shl 16) or
+                        ((rxBuf[6].toInt() and 0xFF) shl 8) or
+                        (rxBuf[7].toInt() and 0xFF)
+                    val rate = (((rxBuf[8].toInt() and 0xFF) shl 8) or (rxBuf[9].toInt() and 0xFF)) * 10
+                    sampleRate = if (rate in 8_000..192_000) rate else AudioProtocol.SAMPLE_RATE
+                    val flags = rxBuf[11].toInt() and 0xFF
+                    remoteMuted = (flags and AudioProtocol.FLAG_MUTED) != 0
+                    isMcastPkt = (flags and AudioProtocol.FLAG_MULTICAST) != 0
+                    payloadOffset = AudioProtocol.HEADER_SIZE
+                    payloadLen = aligned
+                } else {
+                    val aligned = len - (len % AudioProtocol.FRAME_BYTES_PER_SAMPLE_PAIR)
+                    if (aligned <= 0) continue
+                    seq = -1
+                    sampleRate = AudioProtocol.SAMPLE_RATE
+                    remoteMuted = false
+                    isMcastPkt = false
+                    payloadOffset = 0
+                    payloadLen = aligned
+                }
+
                 // Track multicast health before dedup so multicast packets confirm delivery even
                 // if the unicast copy arrived slightly earlier.
-                if (decoded.isMulticast) {
+                if (isMcastPkt) {
                     lastMulticastPacketMs = System.currentTimeMillis()
                     if (!multicastVerified) {
                         multicastVerified = true
@@ -271,23 +314,27 @@ class WifiAudioReceiver(
                     }
                 }
                 // Reject duplicate BTR1 frames when unicast fallback and multicast overlap.
-                if (!dedup.accept(decoded.sequence)) continue
+                if (!dedup.accept(seq)) continue
 
                 packetsIn.incrementAndGet()
                 lastPacketMs = System.currentTimeMillis()
-                lastPacketMuted = decoded.isMuted
-                bytesWindow.addAndGet(decoded.pcmLength.toLong())
+                lastPacketMuted = remoteMuted
+                bytesWindow.addAndGet(payloadLen.toLong())
 
-                val levels = AudioMath.applyGainAndMeasureStereoRms(
-                    decoded.pcmBytes,
-                    decoded.pcmLength,
-                    gain,
-                    isMuted || decoded.isMuted
-                )
-                latestLeft = (latestLeft * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
-                latestRight = (latestRight * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
-
-                localPlayer.write(decoded.pcmBytes, 0, decoded.pcmLength, decoded.sampleRate)
+                val effectiveMuted = isMuted || remoteMuted
+                val localGain = gain
+                if (localGain == 1.0f && !effectiveMuted) {
+                    // Push audio to AudioTrack FIRST for minimal jitter, then update VU meter.
+                    localPlayer.write(rxBuf, payloadOffset, payloadLen, sampleRate)
+                    val levels = AudioMath.applyGainAndMeasureStereoRms(rxBuf, payloadLen, 1.0f, false, payloadOffset)
+                    latestLeft = (latestLeft * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
+                    latestRight = (latestRight * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
+                } else {
+                    val levels = AudioMath.applyGainAndMeasureStereoRms(rxBuf, payloadLen, localGain, effectiveMuted, payloadOffset)
+                    latestLeft = (latestLeft * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
+                    latestRight = (latestRight * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
+                    localPlayer.write(rxBuf, payloadOffset, payloadLen, sampleRate)
+                }
             }
         } catch (e: Exception) {
             if (isReceiving) {
@@ -400,5 +447,29 @@ class WifiAudioReceiver(
             streamMulticastLock?.let { if (it.isHeld) it.release() }
         }
         streamMulticastLock = null
+    }
+
+    private fun acquireStreamWifiLock() {
+        if (streamWifiLock != null) return
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            streamWifiLock = wm?.createWifiLock(mode, "BtRelay::RxWifiLowLatencyLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseStreamWifiLock() {
+        runCatching {
+            streamWifiLock?.let { if (it.isHeld) it.release() }
+        }
+        streamWifiLock = null
     }
 }

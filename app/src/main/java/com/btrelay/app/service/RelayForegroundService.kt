@@ -64,6 +64,7 @@ class RelayForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -209,6 +210,20 @@ class RelayForegroundService : Service() {
                     acquire()
                 }
         }
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "BtRelay::WifiLowLatencyLock")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        }
     }
 
     private fun releaseLocks() {
@@ -220,5 +235,9 @@ class RelayForegroundService : Service() {
             multicastLock?.let { if (it.isHeld) it.release() }
         }
         multicastLock = null
+        runCatching {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        }
+        wifiLock = null
     }
 }

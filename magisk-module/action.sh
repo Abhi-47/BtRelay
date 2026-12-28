@@ -6,7 +6,11 @@ echo "Device: $(getprop ro.product.model) ($(getprop ro.product.device))"
 echo "Android: $(getprop ro.build.version.release) (API $(getprop ro.build.version.sdk))"
 echo ""
 echo "[Active Bluetooth Properties]"
-echo "class_of_device:      $(getprop bluetooth.device.class_of_device)"
+COD_NOW="$(getprop bluetooth.device.class_of_device)"
+echo "class_of_device:      $COD_NOW"
+if [ "$COD_NOW" != "36,4,24" ]; then
+    echo "  WARNING: expected 36,4,24 (Headphones). Vendor init may have overridden it — reboot or run resetprop -n bluetooth.device.class_of_device 36,4,24 then toggle BT OFF/ON."
+fi
 echo "a2dp.sink:            $(getprop bluetooth.profile.a2dp.sink.enabled)"
 echo "a2dp.source:          $(getprop bluetooth.profile.a2dp.source.enabled)"
 echo "avrcp.controller:     $(getprop bluetooth.profile.avrcp.controller.enabled)"

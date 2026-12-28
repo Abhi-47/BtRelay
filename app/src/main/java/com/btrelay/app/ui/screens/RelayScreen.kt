@@ -369,7 +369,7 @@ fun RelayScreen(
                     ToggleRow(
                         icon = Icons.Rounded.GraphicEq,
                         title = "LAN Multicast (239.255.42.99:5005)",
-                        subtitle = "Single stream for all receivers (disable if router drops multicast)",
+                        subtitle = "Off by default (Unicast is faster & more stable on Wi-Fi/hotspots). Enable only for 5+ receivers.",
                         checked = state.multicastEnabled,
                         onCheckedChange = onToggleMulticast
                     )

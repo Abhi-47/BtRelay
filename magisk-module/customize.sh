@@ -26,7 +26,7 @@ else
 fi
 
 # Ensure shell scripts are executable
-for f in service.sh action.sh uninstall.sh; do
+for f in post-fs-data.sh service.sh action.sh uninstall.sh; do
     [ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
 done
 

@@ -37,10 +37,15 @@ enum class InputSource(
     )
 }
 
-enum class LatencyPreset(val label: String, val frameMs: Int, val bufferMultiplier: Int) {
-    ULTRA_LOW("Ultra Low (~30 ms)", 10, 2),
-    BALANCED("Balanced (~60 ms)", 20, 3),
-    STABLE("Stable (~120 ms)", 20, 6)
+enum class LatencyPreset(
+    val label: String,
+    val frameMs: Int,
+    val bufferMultiplier: Int,
+    val targetBufferMs: Int = 64
+) {
+    ULTRA_LOW("Ultra Low (~30 ms)", 10, 2, 32),
+    BALANCED("Balanced (~60 ms)", 20, 3, 64),
+    STABLE("Stable (~120 ms)", 20, 6, 120)
 }
 
 enum class RelayMode {
@@ -135,7 +140,7 @@ data class RelayUiState(
     val udpInputPort: Int = 5004,
     val localOutputEnabled: Boolean = true,
     val wifiBroadcastEnabled: Boolean = true,
-    val multicastEnabled: Boolean = true,
+    val multicastEnabled: Boolean = false,
     val gainPercent: Float = 1.0f,
     val isMuted: Boolean = false,
     val selectedAudioInputId: Int? = null,

@@ -26,7 +26,12 @@ class LocalOutputPlayer {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelConfig, encoding)
         if (minBuf <= 0) return false
-        val targetBuf = (minBuf * latencyPreset.bufferMultiplier)
+        // Size directly in milliseconds rather than multiplying an already-large minBuf by 3x-6x
+        // (which previously caused 250-900 ms of playback delay on Qualcomm/MediaTek phones).
+        val bytesPerMs = (safeRate * 4) / 1000
+        val desiredBuf = latencyPreset.targetBufferMs * bytesPerMs
+        val targetBuf = desiredBuf
+            .coerceAtLeast(minBuf)
             .coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
 
         return try {
@@ -46,6 +51,7 @@ class LocalOutputPlayer {
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(targetBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
 
             if (track.state != AudioTrack.STATE_INITIALIZED) {

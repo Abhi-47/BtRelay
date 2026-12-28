@@ -165,7 +165,12 @@ class AudioRelayEngine(
             val lanIf = NetworkUtils.findLanNetworkInterface()
             try {
                 broadcastAddress = InetAddress.getByName("255.255.255.255")
-                txSocket = DatagramSocket().apply { broadcast = true }
+                txSocket = DatagramSocket().apply {
+                    broadcast = true
+                    sendBufferSize = 64 * 1024
+                    // DSCP EF (0xB8) places audio in Wi-Fi WMM Voice queue for lower jitter/lag.
+                    runCatching { trafficClass = 0xB8 }
+                }
             } catch (e: Exception) {
                 val msg = "Unable to open Wi-Fi unicast socket: ${e.message}"
                 Log.w(tag, msg)
@@ -176,6 +181,8 @@ class AudioRelayEngine(
                 multicastGroup = InetAddress.getByName(AudioProtocol.MULTICAST_GROUP)
                 multicastTxSocket = MulticastSocket().apply {
                     timeToLive = 2
+                    sendBufferSize = 64 * 1024
+                    runCatching { trafficClass = 0xB8 }
                     if (lanIf != null) {
                         runCatching { networkInterface = lanIf }
                     }
@@ -332,10 +339,11 @@ class AudioRelayEngine(
     }
 
     private fun runUdpInputLoop(port: Int) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         try {
             val socket = DatagramSocket(null).apply {
                 reuseAddress = true
-                receiveBufferSize = 256 * 1024
+                receiveBufferSize = 64 * 1024
                 bind(InetSocketAddress(port))
             }
             inputSocket = socket
@@ -424,7 +432,9 @@ class AudioRelayEngine(
                 ?: MediaRecorder.AudioSource.MIC
         }
 
-        val bufSize = (minSize * latencyPreset.bufferMultiplier)
+        val bytesPerMs = (chosenRate * 4) / 1000
+        val bufSize = (latencyPreset.targetBufferMs * bytesPerMs)
+            .coerceAtLeast(minSize)
             .coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
 
         val record = try {
@@ -456,6 +466,7 @@ class AudioRelayEngine(
             statusMessage = "Capturing ${chosenRate / 1000.0} kHz from default audio input"
         }
 
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         audioRecord = record
         record.startRecording()
 
@@ -562,7 +573,9 @@ class AudioRelayEngine(
             return
         }
 
-        val bufSize = (minSize * latencyPreset.bufferMultiplier)
+        val bytesPerMs = (sampleRate * 4) / 1000
+        val bufSize = (latencyPreset.targetBufferMs * bytesPerMs)
+            .coerceAtLeast(minSize)
             .coerceAtLeast(AudioProtocol.PAYLOAD_BYTES_PER_PACKET * 2)
 
         val record = try {
@@ -599,6 +612,7 @@ class AudioRelayEngine(
             return
         }
 
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         audioRecord = record
         statusMessage = "Sharing phone audio to Wi-Fi receivers (play media to stream)"
         record.startRecording()
@@ -834,6 +848,7 @@ class AudioRelayEngine(
 
     private suspend fun runStatsReporter() {
         var lastTime = System.currentTimeMillis()
+        var lastClientsEmit = 0L
         while (isRunning) {
             delay(150)
             val now = System.currentTimeMillis()
@@ -855,7 +870,11 @@ class AudioRelayEngine(
                     statusMessage = statusMessage
                 )
             )
-            emitClients()
+            // Update client packet counters once per second instead of 7x/sec to reduce UI churn.
+            if (now - lastClientsEmit >= 1000L) {
+                lastClientsEmit = now
+                emitClients()
+            }
         }
     }
 

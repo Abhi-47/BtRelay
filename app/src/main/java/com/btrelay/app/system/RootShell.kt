@@ -41,11 +41,18 @@ object RootShell {
     }
 
     fun buildEnableA2dpSinkCommand(): String {
-        return "setprop bluetooth.profile.a2dp.sink.enabled true && " +
-            "setprop bluetooth.profile.avrcp.controller.enabled true && " +
-            "setprop bluetooth.profile.avrcp.target.enabled true && " +
-            "setprop bluetooth.device.class_of_device 36,4,24 && " +
-            "echo 'A2DP Sink + Headphones Class of Device (36,4,24) updated. Toggle Bluetooth OFF/ON (or reboot), then forget & re-pair on the TV/other device to refresh the icon.'"
+        return "if command -v resetprop >/dev/null 2>&1; then RP=resetprop; " +
+            "elif [ -x /data/adb/magisk/magisk ]; then RP='/data/adb/magisk/magisk resetprop'; " +
+            "elif [ -x /data/adb/ksu/bin/resetprop ]; then RP=/data/adb/ksu/bin/resetprop; " +
+            "elif [ -x /data/adb/ap/bin/resetprop ]; then RP=/data/adb/ap/bin/resetprop; " +
+            "else RP=''; fi; " +
+            "setprop bluetooth.profile.a2dp.sink.enabled true; " +
+            "setprop bluetooth.profile.avrcp.controller.enabled true; " +
+            "setprop bluetooth.profile.avrcp.target.enabled true; " +
+            "if [ -n \"\$RP\" ]; then \$RP -n bluetooth.device.class_of_device 36,4,24; else setprop bluetooth.device.class_of_device 36,4,24; fi; " +
+            "echo \"Active class_of_device: \$(getprop bluetooth.device.class_of_device)\"; " +
+            "echo \"Active a2dp.sink: \$(getprop bluetooth.profile.a2dp.sink.enabled)\"; " +
+            "echo 'Toggle Bluetooth OFF/ON (or reboot), then forget & re-pair on the TV/other device to refresh the Headphones icon.'"
     }
 
     fun buildEnableAuracastCommand(): String {

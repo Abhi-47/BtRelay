@@ -13,21 +13,23 @@ object AudioMath {
         pcm: ByteArray,
         length: Int,
         gain: Float,
-        muted: Boolean
+        muted: Boolean,
+        offset: Int = 0
     ): StereoLevels {
         val frameCount = length / 4
         if (frameCount <= 0) return StereoLevels(0f, 0f)
+        val end = (offset + length).coerceAtMost(pcm.size)
         if (muted || gain <= 0.0001f) {
-            pcm.fill(0, 0, length)
+            pcm.fill(0, offset, end)
             return StereoLevels(0f, 0f)
         }
 
         var sumSqL = 0.0
         var sumSqR = 0.0
-        var idx = 0
+        var idx = offset
         val scale = gain.coerceIn(0f, 2.0f)
 
-        while (idx + 3 < length) {
+        while (idx + 3 < end) {
             val rawL = ((pcm[idx + 1].toInt() shl 8) or (pcm[idx].toInt() and 0xFF)).toShort().toInt()
             val rawR = ((pcm[idx + 3].toInt() shl 8) or (pcm[idx + 2].toInt() and 0xFF)).toShort().toInt()
 
