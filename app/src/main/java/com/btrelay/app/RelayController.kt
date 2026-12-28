@@ -100,9 +100,6 @@ class RelayController(private val app: Application) {
         },
         onError = { err ->
             _state.update { it.copy(lastError = err) }
-        },
-        onProjectionStopped = {
-            stopAll()
         }
     )
 
