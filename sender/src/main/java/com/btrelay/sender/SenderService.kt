@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -34,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.sin
 
 /**
  * Ultra-lightweight headless Android TV / projector audio sender compatible with BtRelay.
@@ -68,6 +70,7 @@ class SenderService : Service() {
         const val CHANNEL_ID = "btrelay_sender_channel"
         const val NOTIF_ID = 2001
         const val ACTION_START = "com.btrelay.sender.START"
+        const val ACTION_START_TONE = "com.btrelay.sender.START_TONE"
         const val ACTION_STOP = "com.btrelay.sender.STOP"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "result_data"
@@ -194,6 +197,28 @@ class SenderService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_START_TONE) {
+            val rawTarget = intent.getStringExtra(EXTRA_TARGET).orEmpty()
+            stopStreaming("Starting test tone...")
+            acquireLocks()
+            runCatching {
+                startForeground(
+                    NOTIF_ID,
+                    buildNotification("Sending Wi-Fi test tone..."),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            }.onFailure {
+                runCatching { startForeground(NOTIF_ID, buildNotification("Sending Wi-Fi test tone...")) }
+            }
+            running.set(true)
+            packetsOut.set(0L)
+            bytesWindow.set(0L)
+            seq.set(0)
+            receivers.clear()
+            startNetworkAndLoop(rawTarget, projection = null, testTone = true)
+            return START_STICKY
+        }
+
         if (intent?.action != ACTION_START) {
             return START_NOT_STICKY
         }
@@ -263,8 +288,20 @@ class SenderService : Service() {
             }
         }
         projectionCallback = cb
-        projection.registerCallback(cb, Handler(Looper.getMainLooper()))
+        runCatching {
+            projection.registerCallback(cb, Handler(Looper.getMainLooper()))
+        }.onFailure { e ->
+            stopStreaming("Callback error: ${e.message}")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
+        startNetworkAndLoop(rawTarget, projection = projection, testTone = false)
+        return START_STICKY
+    }
+
+    private fun startNetworkAndLoop(rawTarget: String, projection: MediaProjection?, testTone: Boolean) {
         val parsedTarget = parseTarget(rawTarget)
         val targetThread = Thread({
             directTarget = parsedTarget?.let { (host, port) ->
@@ -292,12 +329,89 @@ class SenderService : Service() {
             startControlThread()
             startBeaconThread()
             startStatsThread()
-            runCaptureLoop(projection)
+            if (testTone || projection == null) {
+                runTestToneLoop()
+            } else {
+                runCaptureLoop(projection)
+            }
         }, "BtRelaySenderCapture")
         captureThread = targetThread
         targetThread.start()
+    }
 
-        return START_STICKY
+    private fun runTestToneLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        statusText = "LIVE (Test Tone 440/554 Hz)"
+        updateNotification(statusText)
+        val frames = PAYLOAD_BYTES / FRAME_BYTES
+        val pcmBuf = ByteArray(PAYLOAD_BYTES)
+        val txBuf = ByteArray(HEADER_SIZE + PAYLOAD_BYTES)
+        txBuf[0] = 'B'.code.toByte()
+        txBuf[1] = 'T'.code.toByte()
+        txBuf[2] = 'R'.code.toByte()
+        txBuf[3] = '1'.code.toByte()
+        val scaledRate = SAMPLE_RATE / 10
+        txBuf[8] = ((scaledRate ushr 8) and 0xFF).toByte()
+        txBuf[9] = (scaledRate and 0xFF).toByte()
+        txBuf[10] = CHANNELS.toByte()
+        txBuf[11] = 0
+        val txPkt = DatagramPacket(txBuf, 0)
+
+        var sampleOffset = 0L
+        val packetNs = (frames * 1_000_000_000L) / SAMPLE_RATE
+        var nextTickNs = System.nanoTime()
+        val twoPi = Math.PI * 2.0
+
+        while (running.get()) {
+            var idx = 0
+            for (i in 0 until frames) {
+                val t = sampleOffset.toDouble() / SAMPLE_RATE.toDouble()
+                val env = 0.25 + 0.15 * sin(twoPi * 0.5 * t)
+                val sL = (sin(twoPi * 440.0 * t) * env * 22000.0).toInt().coerceIn(-32768, 32767)
+                val sR = (sin(twoPi * 554.37 * t) * env * 22000.0).toInt().coerceIn(-32768, 32767)
+                pcmBuf[idx] = (sL and 0xFF).toByte()
+                pcmBuf[idx + 1] = ((sL ushr 8) and 0xFF).toByte()
+                pcmBuf[idx + 2] = (sR and 0xFF).toByte()
+                pcmBuf[idx + 3] = ((sR ushr 8) and 0xFF).toByte()
+                idx += 4
+                sampleOffset++
+            }
+            val s = seq.incrementAndGet()
+            txBuf[4] = ((s ushr 24) and 0xFF).toByte()
+            txBuf[5] = ((s ushr 16) and 0xFF).toByte()
+            txBuf[6] = ((s ushr 8) and 0xFF).toByte()
+            txBuf[7] = (s and 0xFF).toByte()
+            System.arraycopy(pcmBuf, 0, txBuf, HEADER_SIZE, PAYLOAD_BYTES)
+            val pktLen = HEADER_SIZE + PAYLOAD_BYTES
+            val sock = txSocket ?: break
+            bytesWindow.addAndGet(PAYLOAD_BYTES.toLong())
+
+            directTarget?.let { (addr, port) ->
+                try {
+                    txPkt.address = addr
+                    txPkt.port = port
+                    txPkt.length = pktLen
+                    sock.send(txPkt)
+                    packetsOut.incrementAndGet()
+                } catch (_: Exception) {}
+            }
+            for (r in receivers.values) {
+                try {
+                    txPkt.address = r.address
+                    txPkt.port = r.port
+                    txPkt.length = pktLen
+                    sock.send(txPkt)
+                    packetsOut.incrementAndGet()
+                } catch (_: Exception) {}
+            }
+            nextTickNs += packetNs
+            val waitMs = (nextTickNs - System.nanoTime()) / 1_000_000L
+            if (waitMs > 0) {
+                try { Thread.sleep(waitMs) } catch (_: InterruptedException) { break }
+            } else if (waitMs < -50) {
+                nextTickNs = System.nanoTime()
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -574,7 +688,8 @@ class SenderService : Service() {
             Intent(this, SenderService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopAction = Notification.Action.Builder(null, "Stop", stopIntent).build()
+        val stopIcon = Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel)
+        val stopAction = Notification.Action.Builder(stopIcon, "Stop", stopIntent).build()
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("BtRelay Projector Sender")

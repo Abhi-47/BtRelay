@@ -11,8 +11,8 @@ android {
         applicationId = "com.btrelay.sender"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.7"
+        versionCode = 2
+        versionName = "1.0.8"
     }
 
     buildTypes {
