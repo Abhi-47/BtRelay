@@ -88,6 +88,9 @@ class RelayController(private val app: Application) {
         },
         onProjectionStopped = {
             stopAll()
+        },
+        onProjectorStatus = { status ->
+            _state.update { it.copy(projectorStatus = status) }
         }
     )
 
@@ -230,6 +233,14 @@ class RelayController(private val app: Application) {
 
     fun setClientChannelOverride(clientId: String, role: ChannelRole?) {
         relayEngine.setClientChannelOverride(clientId, role)
+    }
+
+    fun setProjectorPaused(paused: Boolean) {
+        relayEngine.sendProjectorCommand(if (paused) "BTPC|PAUSE" else "BTPC|RESUME")
+    }
+
+    fun setProjectorMuted(muted: Boolean) {
+        relayEngine.sendProjectorCommand(if (muted) "BTPC|MUTE|1" else "BTPC|MUTE|0")
     }
 
     fun setGain(gain: Float) {

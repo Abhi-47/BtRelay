@@ -1,6 +1,7 @@
 package com.btrelay.sender
 
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
@@ -28,27 +29,34 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 /**
- * Dialog-free, root-free internal audio capture daemon for stripped Android TV/projectors
+ * Dialog-free, root-free, permanent internal audio capture daemon for stripped Android TV/projectors
  * (e.g. Hi3751V350 / ZUI where com.android.systemui and MediaProjection do not exist).
  *
- * Runs via `adb shell` under uid=2000 (com.android.shell), which already holds
- * android.permission.CAPTURE_AUDIO_OUTPUT and is Doze-whitelisted on Android 12.
+ * Runs under uid=2000 (com.android.shell), which already holds CAPTURE_AUDIO_OUTPUT and is
+ * Doze-whitelisted on Android 12. Survives VLC/heavy video players and auto-reconnects to any
+ * BtRelay Host phone whenever Wi-Fi connects or changes IP.
  *
- * Usage:
- *   APK=$(pm path com.btrelay.sender | cut -d: -f2 | tr -d '\r')
- *   CLASSPATH="$APK" setsid /system/bin/app_process / com.btrelay.sender.ShellCaptureMain [host_ip] [--keep-speaker]
+ * Host Remote Control (UDP :5008):
+ *   BTPC|PING          -> replies BTPS|<paused:0|1>|<muted:0|1>|<rate>|<kbps>|<rms>|<tx>|<mode>
+ *   BTPC|PAUSE         -> releases REMOTE_SUBMIX so projector's own built-in speakers play again
+ *   BTPC|RESUME        -> re-acquires REMOTE_SUBMIX and resumes streaming to Host
+ *   BTPC|MUTE|0|1      -> mutes/unmutes outgoing audio stream
+ *   BTPC|RATE|<hz>     -> sets outgoing sample rate (48000 / 32000 / 24000 / 16000)
  */
 object ShellCaptureMain {
-    private const val SAMPLE_RATE = 48_000
+    private const val CAPTURE_SAMPLE_RATE = 48_000
     private const val CHANNELS = 2
     private const val FRAME_BYTES = 4
-    private const val PAYLOAD_BYTES = 340 * FRAME_BYTES // 1360 B (~7.08 ms)
+    private const val PAYLOAD_BYTES = 340 * FRAME_BYTES // 1360 B (~7.08 ms at 48 kHz)
     private const val HEADER_SIZE = 12
     private const val DEFAULT_HOST_IN_PORT = 5004
     private const val DEFAULT_STREAM_PORT = 5005
     private const val DEFAULT_CONTROL_PORT = 5006
     private const val DEFAULT_DISCOVERY_PORT = 5007
+    private const val PROJECTOR_CTRL_PORT = 5008
     private const val STATUS_FILE = "/data/local/tmp/btrelay_shell_status.txt"
+    private const val PID_FILE = "/data/local/tmp/btrelay_shell.pid"
+    private const val LAST_HOST_FILE = "/data/local/tmp/btrelay_last_host.txt"
 
     private class DirectReceiver(
         val id: String,
@@ -69,10 +77,17 @@ object ShellCaptureMain {
     @Volatile private var autoHostLastSeenMs = 0L
     @Volatile private var activeModeLabel = "init"
     @Volatile private var lastRms = 0f
+    @Volatile private var lastKbps = 0
+
+    // Host-controllable options
+    @Volatile private var paused = false
+    @Volatile private var muted = false
+    @Volatile private var targetTxSampleRate = CAPTURE_SAMPLE_RATE
 
     @JvmStatic
     fun main(args: Array<String>) {
-        println("[BtRelayShell] Starting v1.2.4 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        println("[BtRelayShell] Starting v1.3.0 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        writePid()
         val keepSpeaker = args.any { it == "--keep-speaker" }
         val hostArg = args.firstOrNull { !it.startsWith("--") && it.isNotBlank() }
 
@@ -94,57 +109,111 @@ object ShellCaptureMain {
         }
         println("[BtRelayShell] Obtained context: pkg=${shellContext.packageName}")
 
-        val txSocket = try {
-            DatagramSocket().apply {
-                broadcast = true
-                sendBufferSize = 32 * 1024
-                runCatching { trafficClass = 0xB8 }
-            }
-        } catch (e: Exception) {
-            println("[BtRelayShell] ERROR: UDP socket failed: ${e.message}")
-            writeStatus("ERR: socket ${e.message}")
+        // Wait cleanly for Wi-Fi IPv4 when started automatically at boot.
+        waitForLanIpv4()
+
+        val txSocket = openTxSocket() ?: run {
+            println("[BtRelayShell] ERROR: UDP socket failed")
+            writeStatus("ERR: socket failed")
             return
         }
 
         val audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val capture = openInternalCapture(shellContext, audioManager, keepSpeaker)
-        if (capture == null) {
-            println("[BtRelayShell] ERROR: No internal audio capture method succeeded.")
-            writeStatus("ERR: capture failed")
-            txSocket.close()
-            return
-        }
-
-        val (record, policyObj, modeLabel) = capture
-        activeModeLabel = modeLabel
-        println("[BtRelayShell] LIVE capture started: $modeLabel")
-        writeStatus("LIVE: $modeLabel")
 
         Runtime.getRuntime().addShutdownHook(Thread {
             running.set(false)
-            runCatching { record.stop() }
-            runCatching { record.release() }
-            unregisterAudioPolicy(audioManager, policyObj)
             runCatching { txSocket.close() }
             writeStatus("STOPPED")
+            runCatching { File(PID_FILE).delete() }
         })
 
         startControlThread()
+        startProjectorRemoteControlThread()
         startHostDiscoveryThread(txSocket)
         startBeaconThread(txSocket)
         startStatsThread()
 
+        // Outer supervisor loop handles Host-requested Pause/Resume (releasing r_submix so the
+        // projector's built-in speaker can play whenever desired) and transient audio resets.
+        val pcmBuf = ByteArray(PAYLOAD_BYTES)
+        val resampledBuf = ByteArray(PAYLOAD_BYTES)
+        val txBuf = ByteArray(HEADER_SIZE + PAYLOAD_BYTES)
+        txBuf[0] = 'B'.code.toByte()
+        txBuf[1] = 'T'.code.toByte()
+        txBuf[2] = 'R'.code.toByte()
+        txBuf[3] = '1'.code.toByte()
+        txBuf[10] = CHANNELS.toByte()
+        val txPkt = DatagramPacket(txBuf, 0)
+
         try {
-            runStreamingLoop(record, txSocket)
+            while (running.get()) {
+                if (paused) {
+                    activeModeLabel = "PAUSED (Projector Speaker)"
+                    lastRms = 0f
+                    try { Thread.sleep(250) } catch (_: InterruptedException) { break }
+                    continue
+                }
+
+                val capture = openInternalCapture(shellContext, audioManager, keepSpeaker)
+                if (capture == null) {
+                    activeModeLabel = "Waiting for audio HAL..."
+                    writeStatus("ERR: capture retry")
+                    try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+                    continue
+                }
+
+                val (record, policyObj, modeLabel) = capture
+                activeModeLabel = modeLabel
+                println("[BtRelayShell] LIVE capture started: $modeLabel")
+                writeStatus("LIVE: $modeLabel")
+
+                try {
+                    runCaptureSession(record, txSocket, pcmBuf, resampledBuf, txBuf, txPkt)
+                } finally {
+                    runCatching { record.stop() }
+                    runCatching { record.release() }
+                    unregisterAudioPolicy(audioManager, policyObj)
+                }
+            }
         } finally {
             running.set(false)
-            runCatching { record.stop() }
-            runCatching { record.release() }
-            unregisterAudioPolicy(audioManager, policyObj)
             runCatching { txSocket.close() }
             writeStatus("STOPPED")
+            runCatching { File(PID_FILE).delete() }
             println("[BtRelayShell] Exited cleanly.")
         }
+    }
+
+    private fun waitForLanIpv4() {
+        var announced = false
+        while (running.get()) {
+            val hasIp = runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { ni ->
+                    ni.isUp && !ni.isLoopback && ni.inetAddresses.toList().any {
+                        it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress
+                    }
+                }
+            }.getOrDefault(false)
+            if (hasIp) return
+            if (!announced) {
+                println("[BtRelayShell] Waiting for Wi-Fi IPv4...")
+                writeStatus("WAITING: Wi-Fi")
+                announced = true
+            }
+            try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
+        }
+    }
+
+    private fun openTxSocket(): DatagramSocket? = runCatching {
+        DatagramSocket().apply {
+            broadcast = true
+            sendBufferSize = 32 * 1024
+            runCatching { trafficClass = 0xB8 }
+        }
+    }.getOrNull()
+
+    private fun writePid() {
+        runCatching { File(PID_FILE).writeText(Process.myPid().toString()) }
     }
 
     @SuppressLint("PrivateApi")
@@ -167,7 +236,7 @@ object ShellCaptureMain {
         }.getOrNull()
     }
 
-    @android.annotation.TargetApi(Build.VERSION_CODES.S)
+    @TargetApi(Build.VERSION_CODES.S)
     private fun wrapShellContextApi31(pkgCtx: Context): Context {
         return object : ContextWrapper(pkgCtx) {
             override fun getPackageName(): String = "com.android.shell"
@@ -186,99 +255,25 @@ object ShellCaptureMain {
         val label: String
     )
 
-    /**
-     * Tries:
-     *  1. Hidden AudioPolicy loopback mix (captures all playback apps incl. VLC/AAudio).
-     *     With keepSpeaker=true uses ROUTE_FLAG_LOOP_BACK_RENDER (3), else ROUTE_FLAG_LOOP_BACK (1).
-     *  2. Direct AudioRecord(REMOTE_SUBMIX, 48 kHz, stereo).
-     */
     @SuppressLint("MissingPermission", "PrivateApi")
     private fun openInternalCapture(
         context: Context,
         am: AudioManager?,
         keepSpeaker: Boolean
     ): CaptureHandle? {
-        if (am != null) {
-            // AudioMix.ROUTE_FLAG_RENDER = 1, ROUTE_FLAG_LOOP_BACK = 2, LOOP_BACK_RENDER = 3.
-            val flagsOrder = if (keepSpeaker) intArrayOf(3, 2) else intArrayOf(2, 3)
-            for (routeFlag in flagsOrder) {
-                try {
-                    val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-                    val ruleBuilder = ruleBuilderClass.getConstructor().newInstance()
-                    val addRuleMethod = ruleBuilderClass.getMethod(
-                        "addRule",
-                        AudioAttributes::class.java,
-                        Int::class.javaPrimitiveType
-                    )
-                    val ruleMatch = 0x1 // RULE_MATCH_ATTRIBUTE_USAGE
-                    for (usage in intArrayOf(
-                        AudioAttributes.USAGE_MEDIA,
-                        AudioAttributes.USAGE_GAME,
-                        AudioAttributes.USAGE_UNKNOWN
-                    )) {
-                        val attr = AudioAttributes.Builder().setUsage(usage).build()
-                        addRuleMethod.invoke(ruleBuilder, attr, ruleMatch)
-                    }
-                    val rule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
-
-                    val mixFormat = AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build()
-
-                    val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-                    val ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
-                    val mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(rule)
-                    mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, mixFormat)
-                    mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlag)
-                    val mix = mixBuilderClass.getMethod("build").invoke(mixBuilder)
-
-                    val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
-                    val policyBuilder = policyBuilderClass.getConstructor(Context::class.java).newInstance(context)
-                    val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
-                    policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, mix)
-                    val policy = policyBuilderClass.getMethod("build").invoke(policyBuilder)
-
-                    val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
-                    val regResult = AudioManager::class.java
-                        .getMethod("registerAudioPolicy", policyClass)
-                        .invoke(am, policy) as Int
-                    println("[BtRelayShell] registerAudioPolicy(flag=$routeFlag) -> $regResult")
-                    if (regResult != 0) continue
-
-                    val rec = policyClass.getMethod("createAudioRecordSink", mixClass)
-                        .invoke(policy, mix) as? AudioRecord
-                    if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                        rec.startRecording()
-                        if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                            val modeTag = if (routeFlag == 3) "AudioPolicy LOOPBACK+RENDER" else "AudioPolicy LOOPBACK"
-                            return CaptureHandle(rec, policy, "$modeTag 48kHz")
-                        }
-                        runCatching { rec.release() }
-                    }
-                    unregisterAudioPolicy(am, policy)
-                } catch (e: Exception) {
-                    val cause = e.cause ?: e
-                    println("[BtRelayShell] AudioPolicy(flag=$routeFlag) failed: ${cause.javaClass.simpleName}: ${cause.message}")
-                }
-            }
-        }
-
-        // Fallback: direct REMOTE_SUBMIX AudioRecord with explicit com.android.shell Context
-        // (required on API 31+ so AttributionSource matches uid=2000 instead of "android").
+        // Direct REMOTE_SUBMIX AudioRecord with explicit com.android.shell AttributionSource.
         return runCatching {
             val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
+                CAPTURE_SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
-            val bufSize = ((64 * SAMPLE_RATE * FRAME_BYTES) / 1000)
+            val bufSize = ((64 * CAPTURE_SAMPLE_RATE * FRAME_BYTES) / 1000)
                 .coerceAtLeast(minBuf)
                 .coerceAtLeast(PAYLOAD_BYTES * 2)
             val fmt = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SAMPLE_RATE)
+                .setSampleRate(CAPTURE_SAMPLE_RATE)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                 .build()
             val builder = AudioRecord.Builder()
@@ -290,8 +285,6 @@ object ShellCaptureMain {
                     AudioRecord.Builder::class.java
                         .getMethod("setContext", Context::class.java)
                         .invoke(builder, context)
-                }.onFailure {
-                    println("[BtRelayShell] setContext failed: ${it.message}")
                 }
             }
             val rec = builder.build()
@@ -321,47 +314,64 @@ object ShellCaptureMain {
         }
     }
 
-    private fun runStreamingLoop(record: AudioRecord, sock: DatagramSocket) {
+    private fun runCaptureSession(
+        record: AudioRecord,
+        sock: DatagramSocket,
+        pcmBuf: ByteArray,
+        resampledBuf: ByteArray,
+        txBuf: ByteArray,
+        txPkt: DatagramPacket
+    ) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-        val pcmBuf = ByteArray(PAYLOAD_BYTES)
-        val txBuf = ByteArray(HEADER_SIZE + PAYLOAD_BYTES)
-        txBuf[0] = 'B'.code.toByte()
-        txBuf[1] = 'T'.code.toByte()
-        txBuf[2] = 'R'.code.toByte()
-        txBuf[3] = '1'.code.toByte()
-        val scaledRate = SAMPLE_RATE / 10
-        txBuf[8] = ((scaledRate ushr 8) and 0xFF).toByte()
-        txBuf[9] = (scaledRate and 0xFF).toByte()
-        txBuf[10] = CHANNELS.toByte()
-        txBuf[11] = 0
-        val txPkt = DatagramPacket(txBuf, 0)
+        var consecutiveErrors = 0
 
-        while (running.get()) {
+        while (running.get() && !paused) {
             val read = record.read(pcmBuf, 0, pcmBuf.size)
             if (read > 0) {
+                consecutiveErrors = 0
                 val aligned = read - (read % FRAME_BYTES)
                 if (aligned <= 0) continue
 
-                // Track RMS for diagnostics
-                var sumSq = 0.0
-                val frames = aligned / 4
-                var i = 0
-                while (i + 3 < aligned) {
-                    val l = ((pcmBuf[i + 1].toInt() shl 8) or (pcmBuf[i].toInt() and 0xFF)).toShort().toDouble() / 32768.0
-                    sumSq += l * l
-                    i += 4
+                val isMuted = muted
+                if (isMuted) {
+                    pcmBuf.fill(0, 0, aligned)
+                    lastRms = 0f
+                } else {
+                    var sumSq = 0.0
+                    val frames = aligned / 4
+                    var i = 0
+                    while (i + 3 < aligned) {
+                        val l = ((pcmBuf[i + 1].toInt() shl 8) or (pcmBuf[i].toInt() and 0xFF)).toShort().toDouble() / 32768.0
+                        sumSq += l * l
+                        i += 4
+                    }
+                    val rms = sqrt(sumSq / frames).toFloat()
+                    lastRms = (lastRms * 0.7f + rms * 0.3f).coerceIn(0f, 1f)
                 }
-                val rms = sqrt(sumSq / frames).toFloat()
-                lastRms = (lastRms * 0.7f + rms * 0.3f).coerceIn(0f, 1f)
+
+                val outRate = targetTxSampleRate.coerceIn(16_000, CAPTURE_SAMPLE_RATE)
+                val wireBytes: ByteArray
+                val wireLen: Int
+                if (outRate < CAPTURE_SAMPLE_RATE) {
+                    wireBytes = resampledBuf
+                    wireLen = downsampleStereo(pcmBuf, aligned, CAPTURE_SAMPLE_RATE, outRate, resampledBuf)
+                } else {
+                    wireBytes = pcmBuf
+                    wireLen = aligned
+                }
 
                 val s = seq.incrementAndGet()
+                val scaledRate = outRate / 10
                 txBuf[4] = ((s ushr 24) and 0xFF).toByte()
                 txBuf[5] = ((s ushr 16) and 0xFF).toByte()
                 txBuf[6] = ((s ushr 8) and 0xFF).toByte()
                 txBuf[7] = (s and 0xFF).toByte()
-                System.arraycopy(pcmBuf, 0, txBuf, HEADER_SIZE, aligned)
-                val pktLen = HEADER_SIZE + aligned
-                bytesWindow.addAndGet(aligned.toLong())
+                txBuf[8] = ((scaledRate ushr 8) and 0xFF).toByte()
+                txBuf[9] = (scaledRate and 0xFF).toByte()
+                txBuf[11] = if (isMuted) 1 else 0
+                System.arraycopy(wireBytes, 0, txBuf, HEADER_SIZE, wireLen)
+                val pktLen = HEADER_SIZE + wireLen
+                bytesWindow.addAndGet(wireLen.toLong())
 
                 val host = manualHost ?: autoHost
                 if (host != null) {
@@ -387,10 +397,47 @@ object ShellCaptureMain {
             } else if (read == 0) {
                 try { Thread.sleep(5) } catch (_: InterruptedException) { break }
             } else {
+                consecutiveErrors++
                 println("[BtRelayShell] record.read() returned $read")
-                try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                if (consecutiveErrors >= 15) return
+                try { Thread.sleep(25) } catch (_: InterruptedException) { break }
             }
         }
+    }
+
+    private fun downsampleStereo(
+        src: ByteArray,
+        srcLen: Int,
+        srcRate: Int,
+        dstRate: Int,
+        out: ByteArray
+    ): Int {
+        val srcFrames = srcLen / 4
+        if (srcFrames <= 0) return 0
+        val ratio = srcRate.toDouble() / dstRate.toDouble()
+        val dstFrames = (srcFrames / ratio).toInt().coerceIn(1, out.size / 4)
+        var outIdx = 0
+        for (i in 0 until dstFrames) {
+            val startF = (i * ratio).toInt().coerceIn(0, srcFrames - 1)
+            val endF = (((i + 1) * ratio).toInt()).coerceIn(startF + 1, srcFrames)
+            var sumL = 0
+            var sumR = 0
+            var count = 0
+            for (j in startF until endF) {
+                val p = j * 4
+                sumL += ((src[p + 1].toInt() shl 8) or (src[p].toInt() and 0xFF)).toShort().toInt()
+                sumR += ((src[p + 3].toInt() shl 8) or (src[p + 2].toInt() and 0xFF)).toShort().toInt()
+                count++
+            }
+            val avgL = (sumL / count).coerceIn(-32768, 32767)
+            val avgR = (sumR / count).coerceIn(-32768, 32767)
+            out[outIdx] = (avgL and 0xFF).toByte()
+            out[outIdx + 1] = ((avgL ushr 8) and 0xFF).toByte()
+            out[outIdx + 2] = (avgR and 0xFF).toByte()
+            out[outIdx + 3] = ((avgR ushr 8) and 0xFF).toByte()
+            outIdx += 4
+        }
+        return outIdx
     }
 
     private fun startControlThread() {
@@ -429,6 +476,67 @@ object ShellCaptureMain {
         }, "BtRelayShellCtrl").apply { isDaemon = true; start() }
     }
 
+    /**
+     * Dedicated Host-to-Projector remote control channel (UDP :5008) so the Host phone
+     * controls streaming vs projector speaker, mute, and capture sample rate live.
+     */
+    private fun startProjectorRemoteControlThread() {
+        Thread({
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(PROJECTOR_CTRL_PORT))
+                }
+                val buf = ByteArray(512)
+                val pkt = DatagramPacket(buf, buf.size)
+                while (running.get()) {
+                    pkt.length = buf.size
+                    sock.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8).trim()
+                    if (!msg.startsWith("BTPC|")) continue
+                    val parts = msg.split("|")
+                    val cmd = parts.getOrNull(1)?.uppercase().orEmpty()
+                    when (cmd) {
+                        "PAUSE" -> {
+                            paused = true
+                            println("[BtRelayShell] Host paused stream -> Projector speaker active")
+                        }
+                        "RESUME" -> {
+                            paused = false
+                            println("[BtRelayShell] Host resumed stream -> REMOTE_SUBMIX active")
+                        }
+                        "MUTE" -> {
+                            muted = parts.getOrNull(2) == "1"
+                            println("[BtRelayShell] Host set mute=$muted")
+                        }
+                        "RATE" -> {
+                            val reqRate = parts.getOrNull(2)?.toIntOrNull()
+                            if (reqRate != null && reqRate in intArrayOf(16_000, 24_000, 32_000, 48_000)) {
+                                targetTxSampleRate = reqRate
+                                println("[BtRelayShell] Host set TX sampleRate=$reqRate")
+                            }
+                        }
+                    }
+                    val reply = buildStatusPayload().toByteArray(StandardCharsets.UTF_8)
+                    val sender = pkt.address ?: continue
+                    runCatching { sock.send(DatagramPacket(reply, reply.size, sender, pkt.port)) }
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { sock?.close() }
+            }
+        }, "BtRelayShellRemote").apply { isDaemon = true; start() }
+    }
+
+    private fun buildStatusPayload(): String {
+        val pFlag = if (paused) 1 else 0
+        val mFlag = if (muted) 1 else 0
+        val rmsStr = "%.3f".format(lastRms)
+        val safeMode = activeModeLabel.replace("|", " ")
+        return "BTPS|$pFlag|$mFlag|$targetTxSampleRate|$lastKbps|$rmsStr|${packetsOut.get()}|$safeMode"
+    }
+
     private fun startHostDiscoveryThread(tx: DatagramSocket) {
         val probe = "BTRP".toByteArray(StandardCharsets.UTF_8)
         Thread({
@@ -446,9 +554,15 @@ object ShellCaptureMain {
                     val now = System.currentTimeMillis()
                     if (manualHost == null && autoHost == null && now - lastProbeMs >= 2000L) {
                         lastProbeMs = now
-                        getGatewayFromProc()?.let { gw ->
+                        val candidates = linkedSetOf<String>()
+                        getGatewayFromProc()?.let { candidates.add(it) }
+                        runCatching {
+                            val f = File(LAST_HOST_FILE)
+                            if (f.exists()) f.readText().trim().takeIf { it.contains(".") }?.let { candidates.add(it) }
+                        }
+                        for (ip in candidates) {
                             runCatching {
-                                tx.send(DatagramPacket(probe, probe.size, InetAddress.getByName(gw), DEFAULT_CONTROL_PORT))
+                                tx.send(DatagramPacket(probe, probe.size, InetAddress.getByName(ip), DEFAULT_CONTROL_PORT))
                             }
                         }
                         for (bcast in getBroadcastAddresses()) {
@@ -470,9 +584,14 @@ object ShellCaptureMain {
                     val parts = text.split("|")
                     if (parts.size < 5 || parts[0] != "BTRD") continue
                     if (parts[4].trim().equals("Projector", ignoreCase = true)) continue
+                    val prevIp = autoHost?.first?.hostAddress
                     autoHost = addr to DEFAULT_HOST_IN_PORT
                     autoHostName = parts[1].ifBlank { "BtRelay Host" }
                     autoHostLastSeenMs = System.currentTimeMillis()
+                    if (prevIp != ip) {
+                        println("[BtRelayShell] Auto-connected Host: $autoHostName ($ip:5004)")
+                        runCatching { File(LAST_HOST_FILE).writeText(ip) }
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -492,7 +611,8 @@ object ShellCaptureMain {
                 }
                 val now = System.currentTimeMillis()
                 directReceivers.entries.removeIf { now - it.value.lastSeenMs > 8_000L }
-                if (autoHost != null && now - autoHostLastSeenMs > 10_000L) {
+                if (autoHost != null && now - autoHostLastSeenMs > 8_000L) {
+                    println("[BtRelayShell] Host beacon timed out — re-scanning Wi-Fi")
                     autoHost = null
                     autoHostName = null
                 }
@@ -510,13 +630,15 @@ object ShellCaptureMain {
                 val dt = ((now - lastTs).coerceAtLeast(1L)) / 1000.0
                 lastTs = now
                 val kbps = ((bytesWindow.getAndSet(0L) * 8.0) / 1000.0 / dt).toInt()
+                lastKbps = kbps
                 val host = manualHost ?: autoHost
                 val targetDesc = if (host != null) {
                     "host=${autoHostName ?: host.first.hostAddress} (${host.first.hostAddress}:${host.second})"
                 } else {
                     "host=searching"
                 }
-                val line = "LIVE [$activeModeLabel] $targetDesc | directRx=${directReceivers.size} | kbps=$kbps | rms=${"%.3f".format(lastRms)} | tx=${packetsOut.get()}"
+                val rateLabel = "${targetTxSampleRate / 1000}k"
+                val line = "LIVE [$activeModeLabel tx=$rateLabel] $targetDesc | directRx=${directReceivers.size} | kbps=$kbps | rms=${"%.3f".format(lastRms)} | tx=${packetsOut.get()}"
                 println("[BtRelayShell] $line")
                 writeStatus(line)
             }

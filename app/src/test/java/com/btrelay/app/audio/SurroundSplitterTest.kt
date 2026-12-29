@@ -159,4 +159,22 @@ class SurroundSplitterTest {
         assertEquals(ChannelRole.LFE, ChannelRole.CENTER.resolveFor(SurroundMode.SUBWOOFER_ONLY))
         assertEquals(listOf(ChannelRole.LFE), ChannelRole.availableFor(SurroundMode.SUBWOOFER_ONLY))
     }
+
+    @Test
+    fun mode2_1SeparatesFrontLeftFrontRightAndLfe() {
+        val splitter = SurroundSplitter()
+        val leftBass = generateStereoTone(4800, 60.0, 0.6, 800.0, 0.0)
+        val chunk = 256 * 4
+        var off = 0
+        while (off + chunk <= leftBass.size) {
+            splitter.process(leftBass, off, chunk, 48_000, SurroundMode.SURROUND_2_1)
+            off += chunk
+        }
+        val lv = splitter.getLevelsSnapshot()
+        assertTrue("2.1 LFE should respond to 60 Hz bass, was ${lv[SurroundSplitter.CH_LFE]}", lv[SurroundSplitter.CH_LFE] > 0.1f)
+        assertEquals(ChannelRole.FRONT_LEFT, ChannelRole.SURROUND_LEFT.resolveFor(SurroundMode.SURROUND_2_1))
+        assertEquals(ChannelRole.FRONT_RIGHT, ChannelRole.REAR_RIGHT.resolveFor(SurroundMode.SURROUND_2_1))
+        assertEquals(ChannelRole.FULL_STEREO, ChannelRole.CENTER.resolveFor(SurroundMode.SURROUND_2_1))
+        assertEquals(5, ChannelRole.availableFor(SurroundMode.SURROUND_2_1).size)
+    }
 }

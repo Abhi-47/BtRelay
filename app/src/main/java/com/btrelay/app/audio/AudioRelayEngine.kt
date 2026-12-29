@@ -22,6 +22,7 @@ import com.btrelay.app.model.AudioStats
 import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
+import com.btrelay.app.model.ProjectorStatus
 import com.btrelay.app.model.StreamQuality
 import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.model.WifiReceiverClient
@@ -49,7 +50,8 @@ class AudioRelayEngine(
     private val onStats: (AudioStats) -> Unit,
     private val onClientsChanged: (List<WifiReceiverClient>) -> Unit,
     private val onError: (String) -> Unit,
-    private val onProjectionStopped: () -> Unit = {}
+    private val onProjectionStopped: () -> Unit = {},
+    private val onProjectorStatus: (ProjectorStatus?) -> Unit = {}
 ) {
     /**
      * Thread-safe client record so stats/packet updates never overwrite concurrent mute toggles
@@ -114,6 +116,7 @@ class AudioRelayEngine(
     private var beaconJob: Job? = null
     private var statsJob: Job? = null
     private var socketInitJob: Job? = null
+    private var projectorPollJob: Job? = null
 
     @Volatile private var inputSocket: DatagramSocket? = null
     @Volatile private var controlSocket: DatagramSocket? = null
@@ -123,6 +126,8 @@ class AudioRelayEngine(
     @Volatile private var activeMediaProjection: MediaProjection? = null
     @Volatile private var projectionCallback: MediaProjection.Callback? = null
     @Volatile private var bypassLocalOutputForSource: Boolean = false
+    @Volatile private var lastSenderIp: String? = null
+    @Volatile private var projectorStatus: ProjectorStatus? = null
 
     @Volatile var localOutputEnabled: Boolean = true
     @Volatile var wifiBroadcastEnabled: Boolean = true
@@ -234,6 +239,7 @@ class AudioRelayEngine(
 
             controlJob = scope.launch { runControlServer() }
             beaconJob = scope.launch { runDiscoveryBeaconLoop(inputSource.shortLabel) }
+            projectorPollJob = scope.launch { runProjectorControlLoop() }
             statsJob = scope.launch { runStatsReporter() }
 
             captureJob = scope.launch {
@@ -305,7 +311,31 @@ class AudioRelayEngine(
     }
 
     fun updateStreamQuality(quality: StreamQuality) {
+        val changed = streamQuality != quality
         streamQuality = quality
+        if (changed) {
+            sendProjectorCommand("BTPC|RATE|${quality.targetSampleRate}")
+        }
+    }
+
+    fun sendProjectorCommand(command: String) {
+        val ip = projectorStatus?.address ?: lastSenderIp ?: return
+        scope.launch {
+            runCatching {
+                DatagramSocket().use { sock ->
+                    sock.soTimeout = 1000
+                    val bytes = command.toByteArray(StandardCharsets.UTF_8)
+                    sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), 5008))
+                    val rx = ByteArray(256)
+                    val pkt = DatagramPacket(rx, rx.size)
+                    sock.receive(pkt)
+                    parseProjectorStatusReply(String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8), ip)?.let {
+                        projectorStatus = it
+                        onProjectorStatus(it)
+                    }
+                }
+            }
+        }
     }
 
     fun setClientChannelOverride(clientId: String, role: ChannelRole?) {
@@ -334,11 +364,13 @@ class AudioRelayEngine(
         captureJob?.cancel()
         controlJob?.cancel()
         beaconJob?.cancel()
+        projectorPollJob?.cancel()
         statsJob?.cancel()
         socketInitJob = null
         captureJob = null
         controlJob = null
         beaconJob = null
+        projectorPollJob = null
         statsJob = null
 
         try { inputSocket?.close() } catch (_: Exception) {}
@@ -374,6 +406,8 @@ class AudioRelayEngine(
 
         localPlayer.stop()
         splitter.reset()
+        projectorStatus = null
+        onProjectorStatus(null)
         latestLeftLevel = 0f
         latestRightLevel = 0f
         activeInputLabel = "Idle"
@@ -407,6 +441,9 @@ class AudioRelayEngine(
             while (isRunning) {
                 pkt.length = rxBuf.size
                 socket.receive(pkt)
+                pkt.address?.hostAddress?.let { srcIp ->
+                    if (!NetworkUtils.isLocalIpv4Address(srcIp)) lastSenderIp = srcIp
+                }
                 val decoded = AudioProtocol.decodeAudioPacket(pkt.data, pkt.length) ?: continue
                 packetsIn.incrementAndGet()
                 bytesInWindow.addAndGet(decoded.pcmLength.toLong())
@@ -1059,6 +1096,14 @@ class AudioRelayEngine(
                     val snap = splitter.getLevelsSnapshot()
                     listOf(snap.getOrElse(SurroundSplitter.CH_LFE) { 0f })
                 }
+                SurroundMode.SURROUND_2_1 -> {
+                    val snap = splitter.getLevelsSnapshot()
+                    listOf(
+                        snap.getOrElse(SurroundSplitter.CH_FL) { 0f },
+                        snap.getOrElse(SurroundSplitter.CH_FR) { 0f },
+                        snap.getOrElse(SurroundSplitter.CH_LFE) { 0f }
+                    )
+                }
                 SurroundMode.SURROUND_5_1 -> {
                     val snap = splitter.getLevelsSnapshot()
                     List(6) { i -> snap.getOrElse(i) { 0f } }
@@ -1094,6 +1139,52 @@ class AudioRelayEngine(
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
         return am.getDevices(AudioManager.GET_DEVICES_INPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    }
+
+    private suspend fun runProjectorControlLoop() {
+        val pingBytes = "BTPC|PING".toByteArray(StandardCharsets.UTF_8)
+        while (isRunning) {
+            val targetIp = projectorStatus?.address ?: lastSenderIp
+            if (targetIp != null) {
+                runCatching {
+                    DatagramSocket().use { sock ->
+                        sock.soTimeout = 900
+                        val addr = InetAddress.getByName(targetIp)
+                        sock.send(DatagramPacket(pingBytes, pingBytes.size, addr, 5008))
+                        val rx = ByteArray(256)
+                        val pkt = DatagramPacket(rx, rx.size)
+                        sock.receive(pkt)
+                        val text = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8)
+                        parseProjectorStatusReply(text, targetIp)?.let {
+                            projectorStatus = it
+                            onProjectorStatus(it)
+                        }
+                    }
+                }
+            }
+            val current = projectorStatus
+            if (current != null && System.currentTimeMillis() - current.lastSeenMs > 8_000L) {
+                projectorStatus = null
+                onProjectorStatus(null)
+            }
+            delay(2000)
+        }
+    }
+
+    private fun parseProjectorStatusReply(text: String, ip: String): ProjectorStatus? {
+        val parts = text.trim().split("|")
+        if (parts.size < 8 || parts[0] != "BTPS") return null
+        return ProjectorStatus(
+            address = ip,
+            paused = parts[1] == "1",
+            muted = parts[2] == "1",
+            sampleRate = parts[3].toIntOrNull() ?: AudioProtocol.SAMPLE_RATE,
+            kbps = parts[4].toIntOrNull() ?: 0,
+            rms = parts[5].toFloatOrNull() ?: 0f,
+            packetsOut = parts[6].toLongOrNull() ?: 0L,
+            modeLabel = parts[7].ifBlank { "REMOTE_SUBMIX" },
+            lastSeenMs = System.currentTimeMillis()
+        )
     }
 
     private fun emitClients() {

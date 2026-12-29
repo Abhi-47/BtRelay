@@ -81,6 +81,8 @@ fun RelayScreen(
     onToggleLocalOutput: (Boolean) -> Unit,
     onToggleWifiBroadcast: (Boolean) -> Unit,
     onToggleMulticast: (Boolean) -> Unit,
+    onProjectorPauseToggle: (Boolean) -> Unit,
+    onProjectorMuteToggle: (Boolean) -> Unit,
     onGainChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
     onStartRelay: () -> Unit,
@@ -107,6 +109,65 @@ fun RelayScreen(
             connectedOutputsCount = totalOutputs,
             statusText = state.stats.statusMessage
         )
+
+        state.projectorStatus?.let { proj ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Projector Connected (${proj.address})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        StatusPill(
+                            label = if (proj.paused) "Speaker" else "Streaming",
+                            color = if (proj.paused) AccentAmber else AccentGreen
+                        )
+                    }
+                    Text(
+                        text = "${proj.modeLabel} • ${proj.sampleRate / 1000} kHz • ${proj.kbps} kbps • ${proj.packetsOut} tx",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onProjectorPauseToggle(!proj.paused) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (proj.paused) AccentCyan else SurfaceElevated,
+                                contentColor = if (proj.paused) SurfaceDark else AccentAmber
+                            )
+                        ) {
+                            Text(if (proj.paused) "Stream to Host" else "Use Projector Speaker", maxLines = 1)
+                        }
+                        Button(
+                            onClick = { onProjectorMuteToggle(!proj.muted) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (proj.muted) AccentRed else SurfaceElevated,
+                                contentColor = if (proj.muted) TextPrimary else AccentCyan
+                            )
+                        ) {
+                            Text(if (proj.muted) "Unmute" else "Mute", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
 
         // Primary Start / Stop CTA + Live VU Meter
         Card(
@@ -474,7 +535,7 @@ fun RelayScreen(
                             }
                         } else if (state.surroundMode == SurroundMode.STEREO) {
                             Text(
-                                text = "Switch Surround Splitter to 5.1, 7.1, or Subwoofer Only to pick a specific channel for this Host.",
+                                text = "Switch Surround Splitter to 2.1, 5.1, 7.1, or Subwoofer Only to pick a specific channel for this Host.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextMuted
                             )

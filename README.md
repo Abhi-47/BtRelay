@@ -2,7 +2,13 @@
 
 **BtRelay** turns your Android phones, tablets, and Bluetooth speakers into a low-latency **wireless multi-device surround system** over Wi-Fi — with **no root or Magisk module required**.
 
-## What's New in v1.2.0
+## What's New in v1.3.0
+
+- **Stereo + Sub (2.1) Mode:** Dedicated `2.1` mode (`FL`, `FR`, `120 Hz LFE`) alongside `2.0`, `5.1`, `7.1`, and `Subwoofer Only`.
+- **Host Remote Control of Projector (`UDP :5008`):** The Host **Relay** tab automatically shows a **Projector Connected** control card allowing you to switch between **Stream to Host** and **Use Projector Speaker** (releases `REMOTE_SUBMIX`), **Mute / Unmute** the projector stream, and sync **bitrate / sample rate** (`48 / 32 / 24 / 16 kHz`) directly from the Host phone.
+- **Always-On Projector Daemon (`ShellCaptureMain`):** Zero-root `uid=2000` (`com.android.shell`) `REMOTE_SUBMIX` capture daemon that waits for Wi-Fi on boot, remembers the last Host IP, auto-reconnects across hotspot restarts, and supports permanent boot auto-start on `Hi3751V350` projectors via `/data/local/nlsu/update_after_boot.sh` (no `/system` or `/vendor` edits).
+
+## Previously in v1.2.0
 
 - **Stream Bitrate / Quality Selector (Fixes Clipping on Older Devices):** Choose `High (1536 kbps / 48 kHz)`, `Balanced (1024 kbps / 32 kHz)`, `Low (768 kbps / 24 kHz)`, or `Ultra Low (512 kbps / 16 kHz)` on the Host **Relay** tab. Mono speaker roles (`FL`, `FR`, `C`, `LFE`, `SL`, `SR`, `RL`, `RR`) now transmit as **1-channel PCM**, halving Wi-Fi bitrate again (`256–768 kbps`)!
 - **Soft-Knee Anti-Clipping Limiter:** Smooth limiter in `AudioMath` and `SurroundSplitter` prevents harsh digital clipping/crackling on older DACs, bass-heavy tracks, or boosted gain.

@@ -200,6 +200,7 @@ class SurroundSplitter {
         val delayCap = maxDelaySamples
         val is7_1 = mode == SurroundMode.SURROUND_7_1
         val isSubOnly = mode == SurroundMode.SUBWOOFER_ONLY
+        val is2_1 = mode == SurroundMode.SURROUND_2_1
 
         for (i in 0 until frameCount) {
             val rawL = ((stereoPcm[idx + 1].toInt() shl 8) or (stereoPcm[idx].toInt() and 0xFF)).toShort().toInt()
@@ -214,6 +215,17 @@ class SurroundSplitter {
             val lfe = softLimit(lfeLpf.process(mid) * 1.1f)
             if (isSubOnly) {
                 lfeBuf[i] = floatToShort(lfe)
+                levelAccum[CH_LFE] += lfe * lfe
+                continue
+            }
+            if (is2_1) {
+                val fl21 = softLimit(flHpf.process(l))
+                val fr21 = softLimit(frHpf.process(r))
+                flBuf[i] = floatToShort(fl21)
+                frBuf[i] = floatToShort(fr21)
+                lfeBuf[i] = floatToShort(lfe)
+                levelAccum[CH_FL] += fl21 * fl21
+                levelAccum[CH_FR] += fr21 * fr21
                 levelAccum[CH_LFE] += lfe * lfe
                 continue
             }

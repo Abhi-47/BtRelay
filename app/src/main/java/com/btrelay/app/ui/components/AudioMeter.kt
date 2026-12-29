@@ -71,6 +71,7 @@ fun SurroundLevelMeter(
 ) {
     val labels = when (mode) {
         SurroundMode.SURROUND_7_1 -> listOf("FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR")
+        SurroundMode.SURROUND_2_1 -> listOf("FL", "FR", "LFE")
         SurroundMode.SUBWOOFER_ONLY -> listOf("LFE")
         else -> listOf("FL", "FR", "C", "LFE", "SL", "SR")
     }

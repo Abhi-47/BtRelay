@@ -209,6 +209,8 @@ private fun BtRelayRoot(controller: RelayController) {
                 onToggleLocalOutput = controller::setLocalOutputEnabled,
                 onToggleWifiBroadcast = controller::setWifiBroadcastEnabled,
                 onToggleMulticast = controller::setMulticastEnabled,
+                onProjectorPauseToggle = controller::setProjectorPaused,
+                onProjectorMuteToggle = controller::setProjectorMuted,
                 onGainChange = controller::setGain,
                 onToggleMute = controller::toggleMute,
                 onStartRelay = controller::startHostRelay,

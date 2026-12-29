@@ -64,7 +64,13 @@ enum class SurroundMode(
         code = "2.0",
         label = "Stereo (2.0)",
         shortLabel = "2.0",
-        description = "No surround splitting. Every device receives full stereo unless switched to 5.1 or 7.1."
+        description = "No surround splitting. Every device receives full stereo unless switched to 2.1, 5.1, 7.1, or Sub."
+    ),
+    SURROUND_2_1(
+        code = "2.1",
+        label = "Stereo + Sub (2.1)",
+        shortLabel = "2.1",
+        description = "Splits audio into Front Left (FL), Front Right (FR), and 120 Hz Subwoofer (LFE)."
     ),
     SURROUND_5_1(
         code = "5.1",
@@ -133,6 +139,13 @@ enum class ChannelRole(
     fun resolveFor(mode: SurroundMode): ChannelRole = when (mode) {
         SurroundMode.STEREO -> FULL_STEREO
         SurroundMode.SUBWOOFER_ONLY -> LFE
+        SurroundMode.SURROUND_2_1 -> when (this) {
+            SURROUND_LEFT, REAR_LEFT -> FRONT_LEFT
+            SURROUND_RIGHT, REAR_RIGHT -> FRONT_RIGHT
+            SURROUND_PAIR, REAR_PAIR -> FRONT_PAIR
+            CENTER -> FULL_STEREO
+            else -> this
+        }
         SurroundMode.SURROUND_5_1 -> when (this) {
             REAR_LEFT -> SURROUND_LEFT
             REAR_RIGHT -> SURROUND_RIGHT
@@ -155,6 +168,7 @@ enum class ChannelRole(
         fun availableFor(mode: SurroundMode): List<ChannelRole> = when (mode) {
             SurroundMode.STEREO -> listOf(FULL_STEREO)
             SurroundMode.SUBWOOFER_ONLY -> listOf(LFE)
+            SurroundMode.SURROUND_2_1 -> listOf(FULL_STEREO, FRONT_LEFT, FRONT_RIGHT, LFE, FRONT_PAIR)
             SurroundMode.SURROUND_5_1 -> entries.filter { !it.requires7_1 }
             SurroundMode.SURROUND_7_1 -> entries.toList()
         }
@@ -234,6 +248,18 @@ data class SystemCapabilities(
     val localIpAddress: String = "Unavailable"
 )
 
+data class ProjectorStatus(
+    val address: String,
+    val paused: Boolean = false,
+    val muted: Boolean = false,
+    val sampleRate: Int = 48_000,
+    val kbps: Int = 0,
+    val rms: Float = 0f,
+    val packetsOut: Long = 0L,
+    val modeLabel: String = "REMOTE_SUBMIX",
+    val lastSeenMs: Long = 0L
+)
+
 data class AudioStats(
     val leftLevel: Float = 0f,
     val rightLevel: Float = 0f,
@@ -272,6 +298,7 @@ data class RelayUiState(
     val receiverTargetPort: Int = 5005,
     val receiverConnectedHost: String? = null,
     val capabilities: SystemCapabilities = SystemCapabilities(),
+    val projectorStatus: ProjectorStatus? = null,
     val stats: AudioStats = AudioStats(),
     val lastError: String? = null,
     val infoBanner: String? = null,

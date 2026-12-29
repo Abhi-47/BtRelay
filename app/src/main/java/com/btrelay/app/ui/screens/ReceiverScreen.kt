@@ -179,7 +179,9 @@ fun ReceiverScreen(
                     isReceiving && hostMode == SurroundMode.SUBWOOFER_ONLY ->
                         "Host is in Subwoofer Only mode — playing pure 120 Hz bass (LFE)."
                     isReceiving && hostMode == SurroundMode.STEREO && state.receiverChannelRole != ChannelRole.FULL_STEREO ->
-                        "Host is currently in Stereo (2.0). Switch the Host to Virtual 5.1, 7.1, or Subwoofer Only to split channels."
+                        "Host is currently in Stereo (2.0). Switch the Host to 2.1, 5.1, 7.1, or Subwoofer Only to split channels."
+                    isReceiving && hostMode == SurroundMode.SURROUND_2_1 && state.receiverChannelRole !in ChannelRole.availableFor(SurroundMode.SURROUND_2_1) ->
+                        "Host is in 2.1 mode — playing ${activeRole.label}. Switch Host to 5.1 or 7.1 for surround/center channels."
                     isReceiving && hostMode == SurroundMode.SURROUND_5_1 && state.receiverChannelRole.requires7_1 ->
                         "Host is in 5.1 mode — playing ${activeRole.label}. Switch Host to 7.1 for discrete rear channels."
                     isReceiving && state.stats.activeChannelRole != state.receiverChannelRole && hostMode != SurroundMode.STEREO ->
