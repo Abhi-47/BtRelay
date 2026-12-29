@@ -190,7 +190,13 @@ fun RelayScreen(
                         Text("Live Audio Monitor", style = MaterialTheme.typography.titleSmall, color = TextPrimary, fontWeight = FontWeight.SemiBold)
                     }
                     Text(
-                        text = "${state.stats.bitrateKbps} kbps • ${state.stats.packetsOut} tx",
+                        text = if (state.stats.packetsOut > 0L) {
+                            "${state.stats.bitrateKbps} kbps • ${state.stats.packetsOut} tx"
+                        } else if (state.stats.packetsIn > 0L) {
+                            "${state.stats.bitrateKbps} kbps • ${state.stats.packetsIn} rx"
+                        } else {
+                            "${state.stats.bitrateKbps} kbps • 0 rx"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted
                     )

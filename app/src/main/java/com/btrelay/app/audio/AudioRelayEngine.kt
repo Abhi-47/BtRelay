@@ -11,6 +11,7 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -122,6 +123,8 @@ class AudioRelayEngine(
     @Volatile private var controlSocket: DatagramSocket? = null
     @Volatile private var txSocket: DatagramSocket? = null
     @Volatile private var multicastTxSocket: MulticastSocket? = null
+    @Volatile private var relayWifiLock: WifiManager.WifiLock? = null
+    @Volatile private var relayMulticastLock: WifiManager.MulticastLock? = null
     @Volatile private var audioRecord: AudioRecord? = null
     @Volatile private var activeMediaProjection: MediaProjection? = null
     @Volatile private var projectionCallback: MediaProjection.Callback? = null
@@ -192,6 +195,7 @@ class AudioRelayEngine(
         statusMessage = "Starting ${inputSource.label}..."
 
         // Open TX/multicast sockets off the main thread to avoid NetworkOnMainThreadException.
+        acquireRelayWifiLocks()
         socketInitJob = scope.launch {
             val lanIf = NetworkUtils.findLanNetworkInterface()
             try {
@@ -199,7 +203,7 @@ class AudioRelayEngine(
                 txSocket = DatagramSocket().apply {
                     broadcast = true
                     // Compact send buffer prevents stale audio backlog across 2+ receivers.
-                    sendBufferSize = 32 * 1024
+                    sendBufferSize = 16 * 1024
                     // DSCP EF (0xB8) places audio in Wi-Fi WMM Voice queue for lower jitter/lag.
                     runCatching { trafficClass = 0xB8 }
                 }
@@ -405,6 +409,7 @@ class AudioRelayEngine(
         bypassLocalOutputForSource = false
 
         localPlayer.stop()
+        releaseRelayWifiLocks()
         splitter.reset()
         projectorStatus = null
         onProjectorStatus(null)
@@ -430,24 +435,60 @@ class AudioRelayEngine(
         try {
             val socket = DatagramSocket(null).apply {
                 reuseAddress = true
-                receiveBufferSize = 64 * 1024
+                // Tight 16 KB buffer (~85 ms cap) prevents permanent multi-hundred-ms UDP lag on 2.4 GHz bursts.
+                receiveBufferSize = 16 * 1024
+                runCatching { trafficClass = 0xB8 }
                 bind(InetSocketAddress(port))
             }
             inputSocket = socket
             statusMessage = "Listening for TV/PC audio on UDP :$port"
             val rxBuf = ByteArray(4096)
+            val udpPcmBuf = ByteArray(4096)
             val pkt = DatagramPacket(rxBuf, rxBuf.size)
 
             while (isRunning) {
                 pkt.length = rxBuf.size
                 socket.receive(pkt)
+                val len = pkt.length
+                if (len <= 0) continue
                 pkt.address?.hostAddress?.let { srcIp ->
                     if (!NetworkUtils.isLocalIpv4Address(srcIp)) lastSenderIp = srcIp
                 }
-                val decoded = AudioProtocol.decodeAudioPacket(pkt.data, pkt.length) ?: continue
+
+                // Zero-allocation header parse straight from rxBuf (eliminates 141 GC allocs/sec!).
+                val sampleRate: Int
+                val payloadOffset: Int
+                val payloadLen: Int
+                if (AudioProtocol.hasMagicHeader(rxBuf, len)) {
+                    val rawPayloadLen = len - AudioProtocol.HEADER_SIZE
+                    val rawCh = rxBuf[10].toInt() and 0xFF
+                    val ch = if (rawCh == 1) 1 else AudioProtocol.CHANNELS
+                    val frameBytes = ch * AudioProtocol.BYTES_PER_SAMPLE
+                    val aligned = rawPayloadLen - (rawPayloadLen % frameBytes)
+                    if (aligned <= 0) continue
+                    val rate = (((rxBuf[8].toInt() and 0xFF) shl 8) or (rxBuf[9].toInt() and 0xFF)) * 10
+                    sampleRate = if (rate in 8_000..192_000) rate else AudioProtocol.SAMPLE_RATE
+                    payloadOffset = AudioProtocol.HEADER_SIZE
+                    payloadLen = aligned
+                    if (ch == 1) {
+                        val stereoLen = AudioMath.monoToStereoPcm16(rxBuf, payloadOffset, payloadLen, udpPcmBuf)
+                        packetsIn.incrementAndGet()
+                        bytesInWindow.addAndGet(payloadLen.toLong())
+                        processAndFanOut(udpPcmBuf, stereoLen, sampleRate)
+                        continue
+                    }
+                } else {
+                    val aligned = len - (len % AudioProtocol.FRAME_BYTES_PER_SAMPLE_PAIR)
+                    if (aligned <= 0) continue
+                    sampleRate = AudioProtocol.SAMPLE_RATE
+                    payloadOffset = 0
+                    payloadLen = aligned
+                }
+                if (payloadLen > udpPcmBuf.size) continue
+                System.arraycopy(rxBuf, payloadOffset, udpPcmBuf, 0, payloadLen)
                 packetsIn.incrementAndGet()
-                bytesInWindow.addAndGet(decoded.pcmLength.toLong())
-                processAndFanOut(decoded.pcmBytes, decoded.pcmLength, decoded.sampleRate)
+                bytesInWindow.addAndGet(payloadLen.toLong())
+                processAndFanOut(udpPcmBuf, payloadLen, sampleRate)
             }
         } catch (e: Exception) {
             if (isRunning) {
@@ -1079,15 +1120,27 @@ class AudioRelayEngine(
     }
 
     private suspend fun runStatsReporter() {
-        var lastTime = System.currentTimeMillis()
+        var lastRateTime = System.currentTimeMillis()
+        var smoothedKbps = 0.0
+        var displayedKbps = 0
         var lastClientsEmit = 0L
         while (isRunning) {
             delay(150)
             val now = System.currentTimeMillis()
-            val dtSec = ((now - lastTime).coerceAtLeast(1L)) / 1000.0
-            lastTime = now
-            val bytes = bytesInWindow.getAndSet(0)
-            val kbps = ((bytes * 8.0) / 1000.0 / dtSec).toInt()
+            // Measure & EMA-smooth bitrate over 1-second windows so the display stays rock-steady
+            // instead of jittering wildly every 150 ms.
+            val elapsedMs = now - lastRateTime
+            if (elapsedMs >= 1000L) {
+                val bytes = bytesInWindow.getAndSet(0)
+                val instantKbps = (bytes * 8.0) / elapsedMs.toDouble()
+                smoothedKbps = if (smoothedKbps <= 0.1 || instantKbps <= 0.1) {
+                    instantKbps
+                } else {
+                    smoothedKbps * 0.65 + instantKbps * 0.35
+                }
+                displayedKbps = smoothedKbps.toInt()
+                lastRateTime = now
+            }
             latestLeftLevel *= 0.88f
             latestRightLevel *= 0.88f
             val surroundLevels = when (surroundMode) {
@@ -1120,7 +1173,7 @@ class AudioRelayEngine(
                     rightLevel = latestRightLevel.coerceIn(0f, 1f),
                     packetsIn = packetsIn.get(),
                     packetsOut = packetsOut.get(),
-                    bitrateKbps = kbps,
+                    bitrateKbps = displayedKbps,
                     activeInputLabel = activeInputLabel,
                     statusMessage = statusMessage,
                     surroundLevels = surroundLevels,
@@ -1133,6 +1186,37 @@ class AudioRelayEngine(
                 emitClients()
             }
         }
+    }
+
+    private fun acquireRelayWifiLocks() {
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            if (relayWifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                relayWifiLock = wm.createWifiLock(mode, "BtRelay::HostLowLatencyLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            if (relayMulticastLock == null) {
+                relayMulticastLock = wm.createMulticastLock("BtRelay::HostMcastLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }
+    }
+
+    private fun releaseRelayWifiLocks() {
+        runCatching { relayWifiLock?.let { if (it.isHeld) it.release() } }
+        runCatching { relayMulticastLock?.let { if (it.isHeld) it.release() } }
+        relayWifiLock = null
+        relayMulticastLock = null
     }
 
     private fun findBtA2dpInputDevice(): AudioDeviceInfo? {

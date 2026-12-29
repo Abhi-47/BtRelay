@@ -249,8 +249,8 @@ class WifiAudioReceiver(
             val lanIf = NetworkUtils.findLanNetworkInterface()
             val socket = MulticastSocket(null).apply {
                 reuseAddress = true
-                // Cap receive buffer at 64 KB (~340 ms) so Wi-Fi bursts never build multi-second lag.
-                receiveBufferSize = 64 * 1024
+                // Cap receive buffer at 24 KB (~125 ms) so Wi-Fi bursts never build multi-second lag.
+                receiveBufferSize = 24 * 1024
                 runCatching { trafficClass = 0xB8 }
                 bind(InetSocketAddress(listenPort))
             }
@@ -414,14 +414,24 @@ class WifiAudioReceiver(
     }
 
     private suspend fun runStatsLoop(hostIp: String) {
-        var lastTs = System.currentTimeMillis()
+        var lastRateTs = System.currentTimeMillis()
+        var smoothedKbps = 0.0
+        var displayedKbps = 0
         while (isReceiving) {
             delay(150)
             val now = System.currentTimeMillis()
-            val dtSec = ((now - lastTs).coerceAtLeast(1L)) / 1000.0
-            lastTs = now
-            val bytes = bytesWindow.getAndSet(0)
-            val kbps = ((bytes * 8.0) / 1000.0 / dtSec).toInt()
+            val elapsedMs = now - lastRateTs
+            if (elapsedMs >= 1000L) {
+                val bytes = bytesWindow.getAndSet(0)
+                val instantKbps = (bytes * 8.0) / elapsedMs.toDouble()
+                smoothedKbps = if (smoothedKbps <= 0.1 || instantKbps <= 0.1) {
+                    instantKbps
+                } else {
+                    smoothedKbps * 0.65 + instantKbps * 0.35
+                }
+                displayedKbps = smoothedKbps.toInt()
+                lastRateTs = now
+            }
             latestLeft *= 0.88f
             latestRight *= 0.88f
 
@@ -447,7 +457,7 @@ class WifiAudioReceiver(
                     leftLevel = latestLeft,
                     rightLevel = latestRight,
                     packetsIn = packetsIn.get(),
-                    bitrateKbps = kbps,
+                    bitrateKbps = displayedKbps,
                     activeInputLabel = "Wi-Fi Rx",
                     statusMessage = status,
                     activeChannelRole = activeChannelFromHost

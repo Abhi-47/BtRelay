@@ -41,11 +41,11 @@ enum class LatencyPreset(
     val label: String,
     val frameMs: Int,
     val bufferMultiplier: Int,
-    val targetBufferMs: Int = 64
+    val targetBufferMs: Int = 40
 ) {
-    ULTRA_LOW("Ultra Low (~30 ms)", 10, 2, 32),
-    BALANCED("Balanced (~60 ms)", 20, 3, 64),
-    STABLE("Stable (~120 ms)", 20, 6, 120)
+    ULTRA_LOW("Ultra Low (~24 ms)", 10, 2, 24),
+    BALANCED("Balanced (~40 ms)", 20, 2, 40),
+    STABLE("Stable (~96 ms)", 20, 5, 96)
 }
 
 enum class RelayMode {

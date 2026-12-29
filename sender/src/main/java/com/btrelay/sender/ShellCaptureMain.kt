@@ -207,7 +207,8 @@ object ShellCaptureMain {
     private fun openTxSocket(): DatagramSocket? = runCatching {
         DatagramSocket().apply {
             broadcast = true
-            sendBufferSize = 32 * 1024
+            // Tight send buffer prevents stale backlog across 2.4 GHz Wi-Fi contention bursts.
+            sendBufferSize = 16 * 1024
             runCatching { trafficClass = 0xB8 }
         }
     }.getOrNull()
@@ -268,7 +269,7 @@ object ShellCaptureMain {
                 AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
-            val bufSize = ((64 * CAPTURE_SAMPLE_RATE * FRAME_BYTES) / 1000)
+            val bufSize = ((28 * CAPTURE_SAMPLE_RATE * FRAME_BYTES) / 1000)
                 .coerceAtLeast(minBuf)
                 .coerceAtLeast(PAYLOAD_BYTES * 2)
             val fmt = AudioFormat.Builder()
