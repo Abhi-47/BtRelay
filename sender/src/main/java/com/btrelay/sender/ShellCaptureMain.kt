@@ -70,7 +70,7 @@ object ShellCaptureMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        println("[BtRelayShell] Starting v1.2.2 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        println("[BtRelayShell] Starting v1.2.3 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
         val keepSpeaker = args.any { it == "--keep-speaker" }
         val hostArg = args.firstOrNull { !it.startsWith("--") && it.isNotBlank() }
 
@@ -176,7 +176,8 @@ object ShellCaptureMain {
         keepSpeaker: Boolean
     ): CaptureHandle? {
         if (am != null) {
-            val flagsOrder = if (keepSpeaker) intArrayOf(3, 1) else intArrayOf(1, 3)
+            // AudioMix.ROUTE_FLAG_RENDER = 1, ROUTE_FLAG_LOOP_BACK = 2, LOOP_BACK_RENDER = 3.
+            val flagsOrder = if (keepSpeaker) intArrayOf(3, 2) else intArrayOf(2, 3)
             for (routeFlag in flagsOrder) {
                 try {
                     val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -241,7 +242,8 @@ object ShellCaptureMain {
             }
         }
 
-        // Fallback: direct REMOTE_SUBMIX AudioRecord (requires CAPTURE_AUDIO_OUTPUT — shell has it).
+        // Fallback: direct REMOTE_SUBMIX AudioRecord with explicit com.android.shell Context
+        // (required on API 31+ so AttributionSource matches uid=2000 instead of "android").
         return runCatching {
             val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
@@ -251,13 +253,25 @@ object ShellCaptureMain {
             val bufSize = ((64 * SAMPLE_RATE * FRAME_BYTES) / 1000)
                 .coerceAtLeast(minBuf)
                 .coerceAtLeast(PAYLOAD_BYTES * 2)
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.REMOTE_SUBMIX,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufSize
-            )
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val builder = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(bufSize)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    AudioRecord.Builder::class.java
+                        .getMethod("setContext", Context::class.java)
+                        .invoke(builder, context)
+                }.onFailure {
+                    println("[BtRelayShell] setContext failed: ${it.message}")
+                }
+            }
+            val rec = builder.build()
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 rec.release()
                 println("[BtRelayShell] REMOTE_SUBMIX init failed")
