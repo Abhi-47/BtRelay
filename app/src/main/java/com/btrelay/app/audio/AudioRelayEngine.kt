@@ -463,12 +463,22 @@ class AudioRelayEngine(
                     val rawPayloadLen = len - AudioProtocol.HEADER_SIZE
                     val rawCh = rxBuf[10].toInt() and 0xFF
                     val ch = if (rawCh == 1) 1 else AudioProtocol.CHANNELS
-                    val frameBytes = ch * AudioProtocol.BYTES_PER_SAMPLE
-                    val aligned = rawPayloadLen - (rawPayloadLen % frameBytes)
-                    if (aligned <= 0) continue
+                    val flags = rxBuf[11].toInt() and 0xFF
+                    val isAdpcm = (flags and AudioProtocol.FLAG_ADPCM) != 0
                     val rate = (((rxBuf[8].toInt() and 0xFF) shl 8) or (rxBuf[9].toInt() and 0xFF)) * 10
                     sampleRate = if (rate in 8_000..192_000) rate else AudioProtocol.SAMPLE_RATE
                     payloadOffset = AudioProtocol.HEADER_SIZE
+                    if (isAdpcm) {
+                        val decodedBytes = AdpcmCodec.decodeStereo(rxBuf, payloadOffset, rawPayloadLen, udpPcmBuf)
+                        if (decodedBytes <= 0) continue
+                        packetsIn.incrementAndGet()
+                        bytesInWindow.addAndGet(rawPayloadLen.toLong())
+                        processAndFanOut(udpPcmBuf, decodedBytes, sampleRate)
+                        continue
+                    }
+                    val frameBytes = ch * AudioProtocol.BYTES_PER_SAMPLE
+                    val aligned = rawPayloadLen - (rawPayloadLen % frameBytes)
+                    if (aligned <= 0) continue
                     payloadLen = aligned
                     if (ch == 1) {
                         val stereoLen = AudioMath.monoToStereoPcm16(rxBuf, payloadOffset, payloadLen, udpPcmBuf)

@@ -59,4 +59,37 @@ class AudioMathTest {
         val backBytes = AudioMath.monoToStereoPcm16(mono, 0, monoBytes, backStereo)
         assertEquals(src.size, backBytes)
     }
+
+    @Test
+    fun adpcmCompressesFourToOneWithAccurateRoundTrip() {
+        val frames = AudioProtocol.FRAMES_PER_UDP_PACKET
+        val pcm = ByteArray(frames * 4)
+        AudioMath.fillTestToneStereoPcm(pcm, 0L, 48_000)
+        val adpcm = ByteArray(AdpcmCodec.STATE_HEADER_BYTES + frames)
+        val state = intArrayOf(0, 0)
+        // Warm up step-size index on first packet (real streams keep stepState across packets)
+        AdpcmCodec.encodeStereo(pcm, 0, pcm.size, adpcm, 0, state)
+        val encLen = AdpcmCodec.encodeStereo(pcm, 0, pcm.size, adpcm, 0, state)
+        assertEquals(AdpcmCodec.STATE_HEADER_BYTES + frames, encLen)
+        assertTrue("Expected ~4:1 compression, enc=$encLen vs pcm=${pcm.size}", encLen * 3 < pcm.size)
+
+        val decoded = ByteArray(pcm.size)
+        val decLen = AdpcmCodec.decodeStereo(adpcm, 0, encLen, decoded)
+        assertEquals(pcm.size, decLen)
+
+        // Verify correlation / RMS error is low
+        var errSq = 0.0
+        var sigSq = 0.0
+        var i = 0
+        while (i + 3 < pcm.size) {
+            val orig = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toDouble()
+            val dec = ((decoded[i + 1].toInt() shl 8) or (decoded[i].toInt() and 0xFF)).toShort().toDouble()
+            val d = orig - dec
+            errSq += d * d
+            sigSq += orig * orig
+            i += 4
+        }
+        val relErr = kotlin.math.sqrt(errSq / sigSq.coerceAtLeast(1.0))
+        assertTrue("Expected low ADPCM error < 0.08, got $relErr", relErr < 0.08)
+    }
 }

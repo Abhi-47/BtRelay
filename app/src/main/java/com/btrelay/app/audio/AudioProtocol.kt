@@ -43,6 +43,7 @@ object AudioProtocol {
     const val FLAG_MULTICAST = 2
     const val FLAG_CHANNEL_SHIFT = 2
     const val FLAG_CHANNEL_MASK = 0x3C // 4 bits (0..15) in bits 2..5
+    const val FLAG_ADPCM = 0x40        // bit 6 = zero-lookahead stereo IMA-ADPCM 4:1 payload
     val MAGIC_BYTES: ByteArray = byteArrayOf('B'.code.toByte(), 'T'.code.toByte(), 'R'.code.toByte(), '1'.code.toByte())
 
     // 340 stereo frames = 1360 bytes (~7.08 ms at 48 kHz) — exact 1:1 match with Projector

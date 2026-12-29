@@ -82,13 +82,26 @@ object ShellCaptureMain {
     // Host-controllable options
     @Volatile private var paused = false
     @Volatile private var muted = false
+    @Volatile private var useAdpcm = true
     @Volatile private var targetTxSampleRate = CAPTURE_SAMPLE_RATE
+    private val adpcmState = IntArray(2) // [idxL, idxR]
+    private const val FLAG_ADPCM = 0x40
+    private val ADPCM_INDEX_TABLE = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
+    private val ADPCM_STEP_TABLE = intArrayOf(
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+        34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+        157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+        724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+        3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    )
 
     @JvmStatic
     fun main(args: Array<String>) {
-        println("[BtRelayShell] Starting v1.3.0 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        println("[BtRelayShell] Starting v1.3.3 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
         writePid()
         val keepSpeaker = args.any { it == "--keep-speaker" }
+        if (args.any { it == "--pcm" }) useAdpcm = false
         val hostArg = args.firstOrNull { !it.startsWith("--") && it.isNotBlank() }
 
         if (hostArg != null) {
@@ -363,16 +376,22 @@ object ShellCaptureMain {
 
                 val s = seq.incrementAndGet()
                 val scaledRate = outRate / 10
+                val encodeAdpcm = useAdpcm
                 txBuf[4] = ((s ushr 24) and 0xFF).toByte()
                 txBuf[5] = ((s ushr 16) and 0xFF).toByte()
                 txBuf[6] = ((s ushr 8) and 0xFF).toByte()
                 txBuf[7] = (s and 0xFF).toByte()
                 txBuf[8] = ((scaledRate ushr 8) and 0xFF).toByte()
                 txBuf[9] = (scaledRate and 0xFF).toByte()
-                txBuf[11] = if (isMuted) 1 else 0
-                System.arraycopy(wireBytes, 0, txBuf, HEADER_SIZE, wireLen)
-                val pktLen = HEADER_SIZE + wireLen
-                bytesWindow.addAndGet(wireLen.toLong())
+                txBuf[11] = ((if (isMuted) 1 else 0) or (if (encodeAdpcm) FLAG_ADPCM else 0)).toByte()
+                val payloadLen = if (encodeAdpcm) {
+                    encodeAdpcmStereo(wireBytes, wireLen, txBuf, HEADER_SIZE)
+                } else {
+                    System.arraycopy(wireBytes, 0, txBuf, HEADER_SIZE, wireLen)
+                    wireLen
+                }
+                val pktLen = HEADER_SIZE + payloadLen
+                bytesWindow.addAndGet(payloadLen.toLong())
 
                 val host = manualHost ?: autoHost
                 if (host != null) {
@@ -511,6 +530,10 @@ object ShellCaptureMain {
                             muted = parts.getOrNull(2) == "1"
                             println("[BtRelayShell] Host set mute=$muted")
                         }
+                        "ADPCM" -> {
+                            useAdpcm = parts.getOrNull(2) != "0"
+                            println("[BtRelayShell] Host set ADPCM=$useAdpcm")
+                        }
                         "RATE" -> {
                             val reqRate = parts.getOrNull(2)?.toIntOrNull()
                             if (reqRate != null && reqRate in intArrayOf(16_000, 24_000, 32_000, 48_000)) {
@@ -638,7 +661,7 @@ object ShellCaptureMain {
                 } else {
                     "host=searching"
                 }
-                val rateLabel = "${targetTxSampleRate / 1000}k"
+                val rateLabel = "${targetTxSampleRate / 1000}k${if (useAdpcm) " ADPCM" else " PCM"}"
                 val line = "LIVE [$activeModeLabel tx=$rateLabel] $targetDesc | directRx=${directReceivers.size} | kbps=$kbps | rms=${"%.3f".format(lastRms)} | tx=${packetsOut.get()}"
                 println("[BtRelayShell] $line")
                 writeStatus(line)
@@ -648,6 +671,55 @@ object ShellCaptureMain {
 
     private fun writeStatus(text: String) {
         runCatching { File(STATUS_FILE).writeText(text) }
+    }
+
+    private fun encodeAdpcmStereo(pcm: ByteArray, pcmLen: Int, out: ByteArray, outOffset: Int): Int {
+        val frames = pcmLen / 4
+        if (frames <= 0 || outOffset + 6 + frames > out.size) return 0
+        var predL = ((pcm[1].toInt() shl 8) or (pcm[0].toInt() and 0xFF)).toShort().toInt()
+        var predR = ((pcm[3].toInt() shl 8) or (pcm[2].toInt() and 0xFF)).toShort().toInt()
+        var idxL = adpcmState[0].coerceIn(0, 88)
+        var idxR = adpcmState[1].coerceIn(0, 88)
+        out[outOffset] = (predL and 0xFF).toByte()
+        out[outOffset + 1] = ((predL ushr 8) and 0xFF).toByte()
+        out[outOffset + 2] = (predR and 0xFF).toByte()
+        out[outOffset + 3] = ((predR ushr 8) and 0xFF).toByte()
+        out[outOffset + 4] = idxL.toByte()
+        out[outOffset + 5] = idxR.toByte()
+        var inPos = 0
+        var outPos = outOffset + 6
+        for (i in 0 until frames) {
+            val sL = ((pcm[inPos + 1].toInt() shl 8) or (pcm[inPos].toInt() and 0xFF)).toShort().toInt()
+            val sR = ((pcm[inPos + 3].toInt() shl 8) or (pcm[inPos + 2].toInt() and 0xFF)).toShort().toInt()
+            inPos += 4
+
+            var dL = sL - predL
+            var cL = 0
+            if (dL < 0) { cL = 8; dL = -dL }
+            val stepL = ADPCM_STEP_TABLE[idxL]
+            var vpL = stepL ushr 3
+            if (dL >= stepL) { cL = cL or 4; dL -= stepL; vpL += stepL }
+            if (dL >= stepL ushr 1) { cL = cL or 2; dL -= stepL ushr 1; vpL += stepL ushr 1 }
+            if (dL >= stepL ushr 2) { cL = cL or 1; vpL += stepL ushr 2 }
+            predL = (if ((cL and 8) != 0) predL - vpL else predL + vpL).coerceIn(-32768, 32767)
+            idxL = (idxL + ADPCM_INDEX_TABLE[cL]).coerceIn(0, 88)
+
+            var dR = sR - predR
+            var cR = 0
+            if (dR < 0) { cR = 8; dR = -dR }
+            val stepR = ADPCM_STEP_TABLE[idxR]
+            var vpR = stepR ushr 3
+            if (dR >= stepR) { cR = cR or 4; dR -= stepR; vpR += stepR }
+            if (dR >= stepR ushr 1) { cR = cR or 2; dR -= stepR ushr 1; vpR += stepR ushr 1 }
+            if (dR >= stepR ushr 2) { cR = cR or 1; vpR += stepR ushr 2 }
+            predR = (if ((cR and 8) != 0) predR - vpR else predR + vpR).coerceIn(-32768, 32767)
+            idxR = (idxR + ADPCM_INDEX_TABLE[cR]).coerceIn(0, 88)
+
+            out[outPos++] = (cL or (cR shl 4)).toByte()
+        }
+        adpcmState[0] = idxL
+        adpcmState[1] = idxR
+        return 6 + frames
     }
 
     private fun parseHost(raw: String): Pair<InetAddress, Int>? = runCatching {
