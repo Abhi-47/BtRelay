@@ -79,10 +79,10 @@ object ShellCaptureMain {
     @Volatile private var lastRms = 0f
     @Volatile private var lastKbps = 0
 
-    // Host-controllable options
+    // Host-controllable options (default PCM so direct receivers & older apps NEVER get static noise)
     @Volatile private var paused = false
     @Volatile private var muted = false
-    @Volatile private var useAdpcm = true
+    @Volatile private var useAdpcm = false
     @Volatile private var targetTxSampleRate = CAPTURE_SAMPLE_RATE
     private val adpcmState = IntArray(2) // [idxL, idxR]
     private const val FLAG_ADPCM = 0x40
@@ -98,9 +98,10 @@ object ShellCaptureMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        println("[BtRelayShell] Starting v1.3.3 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        println("[BtRelayShell] Starting v1.3.4 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
         writePid()
         val keepSpeaker = args.any { it == "--keep-speaker" }
+        if (args.any { it == "--adpcm" }) useAdpcm = true
         if (args.any { it == "--pcm" }) useAdpcm = false
         val hostArg = args.firstOrNull { !it.startsWith("--") && it.isNotBlank() }
 
@@ -376,7 +377,8 @@ object ShellCaptureMain {
 
                 val s = seq.incrementAndGet()
                 val scaledRate = outRate / 10
-                val encodeAdpcm = useAdpcm
+                // Only use ADPCM when explicitly enabled AND no direct receivers are attached.
+                val encodeAdpcm = useAdpcm && directReceivers.isEmpty()
                 txBuf[4] = ((s ushr 24) and 0xFF).toByte()
                 txBuf[5] = ((s ushr 16) and 0xFF).toByte()
                 txBuf[6] = ((s ushr 8) and 0xFF).toByte()

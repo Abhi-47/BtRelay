@@ -279,6 +279,7 @@ class WifiAudioReceiver(
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         try {
             val rxBuf = ByteArray(4096)
+            val adpcmBuf = ByteArray(4096)
             val monoExpandBuf = ByteArray(8192)
             val pkt = DatagramPacket(rxBuf, rxBuf.size)
 
@@ -298,13 +299,15 @@ class WifiAudioReceiver(
                 val payloadOffset: Int
                 val payloadLen: Int
 
+                val playSrc: ByteArray
+                val playSrcOffset: Int
+                val playSrcLen: Int
+                val remoteAdpcm: Boolean
+
                 if (AudioProtocol.hasMagicHeader(rxBuf, len)) {
                     val rawPayloadLen = len - AudioProtocol.HEADER_SIZE
                     val rawCh = rxBuf[10].toInt() and 0xFF
                     pktChannels = if (rawCh == 1) 1 else AudioProtocol.CHANNELS
-                    val frameBytes = pktChannels * AudioProtocol.BYTES_PER_SAMPLE
-                    val aligned = rawPayloadLen - (rawPayloadLen % frameBytes)
-                    if (aligned <= 0) continue
                     seq = ((rxBuf[4].toInt() and 0xFF) shl 24) or
                         ((rxBuf[5].toInt() and 0xFF) shl 16) or
                         ((rxBuf[6].toInt() and 0xFF) shl 8) or
@@ -314,11 +317,27 @@ class WifiAudioReceiver(
                     val flags = rxBuf[11].toInt() and 0xFF
                     remoteMuted = (flags and AudioProtocol.FLAG_MUTED) != 0
                     isMcastPkt = (flags and AudioProtocol.FLAG_MULTICAST) != 0
+                    remoteAdpcm = (flags and AudioProtocol.FLAG_ADPCM) != 0
                     pktChannelRole = ChannelRole.fromWireId(
                         (flags and AudioProtocol.FLAG_CHANNEL_MASK) ushr AudioProtocol.FLAG_CHANNEL_SHIFT
                     )
                     payloadOffset = AudioProtocol.HEADER_SIZE
-                    payloadLen = aligned
+                    if (remoteAdpcm) {
+                        val decLen = AdpcmCodec.decodeStereo(rxBuf, payloadOffset, rawPayloadLen, adpcmBuf)
+                        if (decLen <= 0) continue
+                        payloadLen = rawPayloadLen
+                        playSrc = adpcmBuf
+                        playSrcOffset = 0
+                        playSrcLen = decLen
+                    } else {
+                        val frameBytes = pktChannels * AudioProtocol.BYTES_PER_SAMPLE
+                        val aligned = rawPayloadLen - (rawPayloadLen % frameBytes)
+                        if (aligned <= 0) continue
+                        payloadLen = aligned
+                        playSrc = rxBuf
+                        playSrcOffset = payloadOffset
+                        playSrcLen = aligned
+                    }
                 } else {
                     val aligned = len - (len % AudioProtocol.FRAME_BYTES_PER_SAMPLE_PAIR)
                     if (aligned <= 0) continue
@@ -327,9 +346,13 @@ class WifiAudioReceiver(
                     pktChannels = AudioProtocol.CHANNELS
                     remoteMuted = false
                     isMcastPkt = false
+                    remoteAdpcm = false
                     pktChannelRole = ChannelRole.FULL_STEREO
                     payloadOffset = 0
                     payloadLen = aligned
+                    playSrc = rxBuf
+                    playSrcOffset = 0
+                    playSrcLen = aligned
                 }
 
                 // Track multicast health before dedup so multicast packets confirm delivery even
@@ -355,14 +378,14 @@ class WifiAudioReceiver(
                 val playBuf: ByteArray
                 val playOffset: Int
                 val playLen: Int
-                if (pktChannels == 1) {
-                    playLen = AudioMath.monoToStereoPcm16(rxBuf, payloadOffset, payloadLen, monoExpandBuf)
+                if (!remoteAdpcm && pktChannels == 1) {
+                    playLen = AudioMath.monoToStereoPcm16(playSrc, playSrcOffset, playSrcLen, monoExpandBuf)
                     playBuf = monoExpandBuf
                     playOffset = 0
                 } else {
-                    playBuf = rxBuf
-                    playOffset = payloadOffset
-                    playLen = payloadLen
+                    playBuf = playSrc
+                    playOffset = playSrcOffset
+                    playLen = playSrcLen
                 }
 
                 val effectiveMuted = isMuted || remoteMuted
