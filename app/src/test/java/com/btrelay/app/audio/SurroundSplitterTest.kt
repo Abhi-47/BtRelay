@@ -138,4 +138,25 @@ class SurroundSplitterTest {
         assertEquals(ChannelRole.FULL_STEREO, ChannelRole.CENTER.resolveFor(SurroundMode.STEREO))
         assertEquals(ChannelRole.REAR_RIGHT, ChannelRole.REAR_RIGHT.resolveFor(SurroundMode.SURROUND_7_1))
     }
+
+    @Test
+    fun subwooferOnlyModeIsolatesLowBassAndMapsAllRolesToLfe() {
+        val bassSplitter = SurroundSplitter()
+        val highSplitter = SurroundSplitter()
+        val bass = generateStereoTone(4800, 60.0, 0.7, 60.0, 0.7)
+        val high = generateStereoTone(4800, 2000.0, 0.7, 2000.0, 0.7)
+        val chunk = 256 * 4
+        var off = 0
+        while (off + chunk <= bass.size) {
+            bassSplitter.process(bass, off, chunk, 48_000, SurroundMode.SUBWOOFER_ONLY)
+            highSplitter.process(high, off, chunk, 48_000, SurroundMode.SUBWOOFER_ONLY)
+            off += chunk
+        }
+        val bassLfe = bassSplitter.getLevelsSnapshot()[SurroundSplitter.CH_LFE]
+        val highLfe = highSplitter.getLevelsSnapshot()[SurroundSplitter.CH_LFE]
+        assertTrue("Subwoofer Only 60 Hz ($bassLfe) should greatly exceed 2 kHz ($highLfe)", bassLfe > highLfe * 4f)
+        assertEquals(ChannelRole.LFE, ChannelRole.FULL_STEREO.resolveFor(SurroundMode.SUBWOOFER_ONLY))
+        assertEquals(ChannelRole.LFE, ChannelRole.CENTER.resolveFor(SurroundMode.SUBWOOFER_ONLY))
+        assertEquals(listOf(ChannelRole.LFE), ChannelRole.availableFor(SurroundMode.SUBWOOFER_ONLY))
+    }
 }

@@ -28,12 +28,33 @@ class AudioMathTest {
     }
 
     @Test
-    fun gainScalingClampsWithoutOverflow() {
+    fun gainScalingSoftLimitsWithoutClipping() {
         val buf = byteArrayOf(0x00, 0x60, 0x00, 0xA0.toByte()) // +24576 L, -24576 R
         AudioMath.applyGainAndMeasureStereoRms(buf, buf.size, gain = 2.0f, muted = false)
         val outL = ((buf[1].toInt() shl 8) or (buf[0].toInt() and 0xFF)).toShort().toInt()
         val outR = ((buf[3].toInt() shl 8) or (buf[2].toInt() and 0xFF)).toShort().toInt()
-        assertEquals(32767, outL)
-        assertEquals(-32768, outR)
+        assertTrue("Expected soft-limited positive L below 32767, got $outL", outL in 28000..31000)
+        assertTrue("Expected soft-limited negative R above -32768, got $outR", outR in -31000..-28000)
+    }
+
+    @Test
+    fun resampleAndMonoConversionProduceExpectedLengths() {
+        val src = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET) // 256 stereo frames at 48 kHz
+        AudioMath.fillTestToneStereoPcm(src, 0L, 48_000)
+        val out24 = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+        val bytes24 = AudioMath.resampleStereoPcm16(src, 0, src.size, 48_000, 24_000, out24)
+        assertEquals(128 * 4, bytes24)
+
+        val out16 = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+        val bytes16 = AudioMath.resampleStereoPcm16(src, 0, src.size, 48_000, 16_000, out16)
+        assertTrue("Expected ~85 frames at 16 kHz, got ${bytes16 / 4}", bytes16 / 4 in 84..86)
+
+        val mono = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET / 2)
+        val monoBytes = AudioMath.stereoToMonoPcm16(src, 0, src.size, mono)
+        assertEquals(256 * 2, monoBytes)
+
+        val backStereo = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+        val backBytes = AudioMath.monoToStereoPcm16(mono, 0, monoBytes, backStereo)
+        assertEquals(src.size, backBytes)
     }
 }

@@ -22,6 +22,7 @@ import com.btrelay.app.model.AudioStats
 import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
+import com.btrelay.app.model.StreamQuality
 import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.model.WifiReceiverClient
 import kotlinx.coroutines.CoroutineScope
@@ -104,6 +105,8 @@ class AudioRelayEngine(
     private val txPacketBuf = ByteArray(AudioProtocol.HEADER_SIZE + AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
     private val rolePcmBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
     private val localRolePcmBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+    private val resamplePcmBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+    private val monoPcmBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET / 2)
     private val txDatagram = DatagramPacket(txPacketBuf, 0)
 
     private var captureJob: Job? = null
@@ -125,6 +128,7 @@ class AudioRelayEngine(
     @Volatile var wifiBroadcastEnabled: Boolean = true
     @Volatile var multicastEnabled: Boolean = true
     @Volatile var surroundMode: SurroundMode = SurroundMode.STEREO
+    @Volatile var streamQuality: StreamQuality = StreamQuality.HIGH
     @Volatile var localChannelRole: ChannelRole = ChannelRole.FULL_STEREO
     @Volatile var gain: Float = 1.0f
     @Volatile var isMuted: Boolean = false
@@ -298,6 +302,10 @@ class AudioRelayEngine(
 
     fun updateLocalChannelRole(role: ChannelRole) {
         localChannelRole = role
+    }
+
+    fun updateStreamQuality(quality: StreamQuality) {
+        streamQuality = quality
     }
 
     fun setClientChannelOverride(clientId: String, role: ChannelRole?) {
@@ -752,20 +760,20 @@ class AudioRelayEngine(
 
             if (broadcast) {
                 val seq = sequence.incrementAndGet()
-                val baseEncodedLen = AudioProtocol.encodeAudioPacket(
-                    sequence = seq,
-                    pcm = pcm,
-                    offset = offset,
-                    length = alignedChunk,
-                    isMuted = isMuted,
-                    outBuffer = txPacketBuf,
-                    sampleRate = sampleRate,
-                    isMulticast = true,
-                    channelRole = ChannelRole.FULL_STEREO
+                val quality = streamQuality
+                val baseEncodedLen = encodeForWire(
+                    seq = seq,
+                    stereoSrc = pcm,
+                    stereoOffset = offset,
+                    stereoLength = alignedChunk,
+                    srcRate = sampleRate,
+                    targetRate = quality.targetSampleRate,
+                    targetRole = ChannelRole.FULL_STEREO,
+                    isMulticast = true
                 )
 
                 // Send multicast when enabled, carrying FULL_STEREO. Receivers requesting a discrete
-                // 5.1/7.1 channel always receive their exact channel over unicast below.
+                // 5.1/7.1/Sub channel always receive their exact channel over unicast below.
                 val sentMulticast = if (multicastEnabled && mcastTx != null && mcastGroup != null) {
                     try {
                         txDatagram.address = mcastGroup
@@ -796,30 +804,28 @@ class AudioRelayEngine(
                             continue
                         }
                         if (targetRole != encodedRole) {
-                            if (targetRole == ChannelRole.FULL_STEREO || !splitActive) {
-                                encodedLen = AudioProtocol.encodeAudioPacket(
-                                    sequence = seq,
-                                    pcm = pcm,
-                                    offset = offset,
-                                    length = alignedChunk,
-                                    isMuted = isMuted,
-                                    outBuffer = txPacketBuf,
-                                    sampleRate = sampleRate,
-                                    isMulticast = false,
-                                    channelRole = ChannelRole.FULL_STEREO
+                            encodedLen = if (targetRole == ChannelRole.FULL_STEREO || !splitActive) {
+                                encodeForWire(
+                                    seq = seq,
+                                    stereoSrc = pcm,
+                                    stereoOffset = offset,
+                                    stereoLength = alignedChunk,
+                                    srcRate = sampleRate,
+                                    targetRate = quality.targetSampleRate,
+                                    targetRole = ChannelRole.FULL_STEREO,
+                                    isMulticast = false
                                 )
                             } else {
                                 splitter.writeRoleToStereoPcm(targetRole, mode, pcm, offset, rolePcmBuf, frameCount)
-                                encodedLen = AudioProtocol.encodeAudioPacket(
-                                    sequence = seq,
-                                    pcm = rolePcmBuf,
-                                    offset = 0,
-                                    length = alignedChunk,
-                                    isMuted = isMuted,
-                                    outBuffer = txPacketBuf,
-                                    sampleRate = sampleRate,
-                                    isMulticast = false,
-                                    channelRole = targetRole
+                                encodeForWire(
+                                    seq = seq,
+                                    stereoSrc = rolePcmBuf,
+                                    stereoOffset = 0,
+                                    stereoLength = alignedChunk,
+                                    srcRate = sampleRate,
+                                    targetRate = quality.targetSampleRate,
+                                    targetRole = targetRole,
+                                    isMulticast = false
                                 )
                             }
                             encodedRole = targetRole
@@ -837,6 +843,74 @@ class AudioRelayEngine(
                 }
             }
             offset += alignedChunk
+        }
+    }
+
+    /**
+     * Resamples to [targetRate] when needed and packs mono channel roles as 1-channel PCM
+     * to halve Wi-Fi bitrate on older devices and busy hotspots.
+     */
+    private fun encodeForWire(
+        seq: Int,
+        stereoSrc: ByteArray,
+        stereoOffset: Int,
+        stereoLength: Int,
+        srcRate: Int,
+        targetRate: Int,
+        targetRole: ChannelRole,
+        isMulticast: Boolean
+    ): Int {
+        val wireRate: Int
+        val resampledBuf: ByteArray
+        val resampledOffset: Int
+        val resampledLen: Int
+        if (targetRate < srcRate) {
+            wireRate = targetRate
+            resampledBuf = resamplePcmBuf
+            resampledOffset = 0
+            resampledLen = AudioMath.resampleStereoPcm16(
+                src = stereoSrc,
+                srcOffset = stereoOffset,
+                srcLength = stereoLength,
+                srcRate = srcRate,
+                dstRate = targetRate,
+                out = resamplePcmBuf
+            )
+        } else {
+            wireRate = srcRate
+            resampledBuf = stereoSrc
+            resampledOffset = stereoOffset
+            resampledLen = stereoLength
+        }
+
+        // Send mono roles (FL, FR, C, LFE, SL, SR, RL, RR) as single-channel PCM (50% less bandwidth).
+        return if (!targetRole.isPair && targetRole != ChannelRole.FULL_STEREO) {
+            val monoLen = AudioMath.stereoToMonoPcm16(resampledBuf, resampledOffset, resampledLen, monoPcmBuf)
+            AudioProtocol.encodeAudioPacket(
+                sequence = seq,
+                pcm = monoPcmBuf,
+                offset = 0,
+                length = monoLen,
+                isMuted = isMuted,
+                outBuffer = txPacketBuf,
+                sampleRate = wireRate,
+                channels = 1,
+                isMulticast = isMulticast,
+                channelRole = targetRole
+            )
+        } else {
+            AudioProtocol.encodeAudioPacket(
+                sequence = seq,
+                pcm = resampledBuf,
+                offset = resampledOffset,
+                length = resampledLen,
+                isMuted = isMuted,
+                outBuffer = txPacketBuf,
+                sampleRate = wireRate,
+                channels = 2,
+                isMulticast = isMulticast,
+                channelRole = targetRole
+            )
         }
     }
 
@@ -883,6 +957,21 @@ class AudioRelayEngine(
                 } else if (msg.startsWith("BTRL|")) {
                     val id = msg.removePrefix("BTRL|").trim()
                     if (id.isNotEmpty()) removeClient(id)
+                } else if (msg.startsWith("BTRP")) {
+                    // Unicast discovery probe reply so Projector/Receivers find Host even on
+                    // Android mobile hotspots where subnet UDP broadcasts are dropped.
+                    val addr = pkt.address ?: continue
+                    val hostName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "BtRelay Host" }
+                    val reply = AudioProtocol.buildDiscoveryBeacon(
+                        hostName = hostName,
+                        streamPort = AudioProtocol.DEFAULT_STREAM_OUT_PORT,
+                        controlPort = AudioProtocol.DEFAULT_CONTROL_PORT,
+                        inputLabel = activeInputLabel,
+                        surroundMode = surroundMode
+                    )
+                    runCatching {
+                        socket.send(DatagramPacket(reply, reply.size, addr, AudioProtocol.DEFAULT_DISCOVERY_PORT))
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -964,12 +1053,20 @@ class AudioRelayEngine(
             val kbps = ((bytes * 8.0) / 1000.0 / dtSec).toInt()
             latestLeftLevel *= 0.88f
             latestRightLevel *= 0.88f
-            val surroundLevels = if (surroundMode != SurroundMode.STEREO) {
-                val snap = splitter.getLevelsSnapshot()
-                val count = if (surroundMode == SurroundMode.SURROUND_7_1) 8 else 6
-                List(count) { i -> snap.getOrElse(i) { 0f } }
-            } else {
-                emptyList()
+            val surroundLevels = when (surroundMode) {
+                SurroundMode.STEREO -> emptyList()
+                SurroundMode.SUBWOOFER_ONLY -> {
+                    val snap = splitter.getLevelsSnapshot()
+                    listOf(snap.getOrElse(SurroundSplitter.CH_LFE) { 0f })
+                }
+                SurroundMode.SURROUND_5_1 -> {
+                    val snap = splitter.getLevelsSnapshot()
+                    List(6) { i -> snap.getOrElse(i) { 0f } }
+                }
+                SurroundMode.SURROUND_7_1 -> {
+                    val snap = splitter.getLevelsSnapshot()
+                    List(8) { i -> snap.getOrElse(i) { 0f } }
+                }
             }
 
             onStats(

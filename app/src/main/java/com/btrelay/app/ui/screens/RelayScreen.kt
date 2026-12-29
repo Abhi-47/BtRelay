@@ -51,6 +51,7 @@ import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
 import com.btrelay.app.model.RelayMode
 import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.model.StreamQuality
 import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.ui.components.SectionHeader
 import com.btrelay.app.ui.components.SignalPipelineCard
@@ -72,6 +73,7 @@ fun RelayScreen(
     state: RelayUiState,
     onSelectInput: (InputSource) -> Unit,
     onSelectLatency: (LatencyPreset) -> Unit,
+    onSelectStreamQuality: (StreamQuality) -> Unit,
     onSelectSurroundMode: (SurroundMode) -> Unit,
     onSelectHostLocalChannel: (ChannelRole) -> Unit,
     onSelectAudioInput: (Int) -> Unit,
@@ -402,31 +404,12 @@ fun RelayScreen(
                         isMuted = state.isMuted
                     )
                     Text(
-                        text = "Host Phone Plays:",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextPrimary
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ChannelRole.availableFor(state.surroundMode).forEach { role ->
-                            FilterChip(
-                                selected = state.hostLocalChannel == role,
-                                onClick = { onSelectHostLocalChannel(role) },
-                                label = { Text(role.shortLabel) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AccentCyan.copy(alpha = 0.2f),
-                                    selectedLabelColor = AccentCyan
-                                )
-                            )
-                        }
-                    }
-                    Text(
-                        text = "Projector sends full stereo over Wi-Fi; this Host splits it into virtual ${state.surroundMode.shortLabel}. " +
-                            "Each receiver picks its own speaker channel in the Receiver tab (or override in Devices).",
+                        text = if (state.surroundMode == SurroundMode.SUBWOOFER_ONLY) {
+                            "Subwoofer Only active: Host and all receivers play pure 120 Hz low-pass bass (LFE) with soft-limiter protection."
+                        } else {
+                            "Projector sends full stereo over Wi-Fi; this Host splits it into virtual ${state.surroundMode.shortLabel}. " +
+                                "Each receiver (and this Host below) picks its own speaker channel."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted
                     )
@@ -448,11 +431,63 @@ fun RelayScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ToggleRow(
                     icon = Icons.Rounded.Bluetooth,
-                    title = "Local Bluetooth Output",
-                    subtitle = "Plays to this phone's active Bluetooth headset / Auracast / Dual Audio",
+                    title = "Local Bluetooth Output (Host as Receiver)",
+                    subtitle = "Plays chosen channel to this Host's speaker or paired Bluetooth headset",
                     checked = state.localOutputEnabled,
                     onCheckedChange = onToggleLocalOutput
                 )
+                if (state.localOutputEnabled) {
+                    val hostRoles = ChannelRole.availableFor(state.surroundMode)
+                    val resolvedHostRole = state.hostLocalChannel.resolveFor(state.surroundMode)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Host Plays: ${resolvedHostRole.label}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AccentCyan,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            StatusPill(label = resolvedHostRole.shortLabel, color = AccentCyan)
+                        }
+                        if (hostRoles.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                hostRoles.forEach { role ->
+                                    FilterChip(
+                                        selected = state.hostLocalChannel == role,
+                                        onClick = { onSelectHostLocalChannel(role) },
+                                        label = { Text(role.shortLabel) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AccentCyan.copy(alpha = 0.2f),
+                                            selectedLabelColor = AccentCyan
+                                        )
+                                    )
+                                }
+                            }
+                        } else if (state.surroundMode == SurroundMode.STEREO) {
+                            Text(
+                                text = "Switch Surround Splitter to 5.1, 7.1, or Subwoofer Only to pick a specific channel for this Host.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                        }
+                        if (state.selectedInput == InputSource.PHONE_AUDIO) {
+                            Text(
+                                text = "Note: Local output is bypassed in Phone Audio capture mode to avoid double-playing your headset.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AccentAmber
+                            )
+                        }
+                    }
+                }
                 ToggleRow(
                     icon = Icons.Rounded.Wifi,
                     title = "Wi-Fi Multi-Receiver Broadcast",
@@ -482,6 +517,30 @@ fun RelayScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Open Auracast / Audio Sharing Settings")
                 }
+            }
+        }
+
+        // Stream bitrate / quality preset (fixes clipping on older devices / hotspots)
+        SectionHeader(
+            title = "Stream Bitrate / Quality",
+            subtitle = "Lower bitrate stops audio clipping & dropouts on older phones or hotspots (mono roles auto-halve bitrate)"
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StreamQuality.entries.forEach { quality ->
+                FilterChip(
+                    selected = state.streamQuality == quality,
+                    onClick = { onSelectStreamQuality(quality) },
+                    label = { Text(quality.label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AccentGreen.copy(alpha = 0.2f),
+                        selectedLabelColor = AccentGreen
+                    )
+                )
             }
         }
 

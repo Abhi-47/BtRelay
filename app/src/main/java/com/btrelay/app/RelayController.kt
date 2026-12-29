@@ -16,6 +16,7 @@ import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
 import com.btrelay.app.model.RelayMode
 import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.model.StreamQuality
 import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.service.RelayForegroundService
 import com.btrelay.app.system.RootShell
@@ -212,6 +213,11 @@ class RelayController(private val app: Application) {
         }
     }
 
+    fun selectStreamQuality(quality: StreamQuality) {
+        relayEngine.updateStreamQuality(quality)
+        _state.update { it.copy(streamQuality = quality) }
+    }
+
     fun selectHostLocalChannel(role: ChannelRole) {
         relayEngine.updateLocalChannelRole(role)
         _state.update { it.copy(hostLocalChannel = role) }
@@ -259,6 +265,7 @@ class RelayController(private val app: Application) {
         relayEngine.localOutputEnabled = current.localOutputEnabled
         relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
         relayEngine.multicastEnabled = current.multicastEnabled
+        relayEngine.updateStreamQuality(current.streamQuality)
         relayEngine.updateSurroundMode(current.surroundMode)
         relayEngine.updateLocalChannelRole(current.hostLocalChannel)
         relayEngine.gain = current.gainPercent
@@ -338,6 +345,7 @@ class RelayController(private val app: Application) {
         relayEngine.localOutputEnabled = current.localOutputEnabled
         relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
         relayEngine.multicastEnabled = current.multicastEnabled
+        relayEngine.updateStreamQuality(current.streamQuality)
         relayEngine.updateSurroundMode(current.surroundMode)
         relayEngine.updateLocalChannelRole(current.hostLocalChannel)
         relayEngine.gain = current.gainPercent

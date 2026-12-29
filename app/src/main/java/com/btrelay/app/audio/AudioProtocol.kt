@@ -132,12 +132,14 @@ object AudioProtocol {
         if (length <= 0) return null
         return if (hasMagicHeader(data, length)) {
             val payloadLen = length - HEADER_SIZE
-            val alignedPayload = payloadLen - (payloadLen % FRAME_BYTES_PER_SAMPLE_PAIR)
-            if (alignedPayload <= 0) return null
             val bb = ByteBuffer.wrap(data, 4, 8).order(ByteOrder.BIG_ENDIAN)
             val seq = bb.int
             val sampleRate = (bb.short.toInt() and 0xFFFF) * 10
-            val channels = bb.get().toInt() and 0xFF
+            val rawChannels = bb.get().toInt() and 0xFF
+            val channels = if (rawChannels in 1..2) rawChannels else CHANNELS
+            val frameBytes = channels * BYTES_PER_SAMPLE
+            val alignedPayload = payloadLen - (payloadLen % frameBytes)
+            if (alignedPayload <= 0) return null
             val flags = bb.get().toInt() and 0xFF
             val channelRole = com.btrelay.app.model.ChannelRole.fromWireId((flags and FLAG_CHANNEL_MASK) ushr FLAG_CHANNEL_SHIFT)
             val payload = ByteArray(alignedPayload)
@@ -145,7 +147,7 @@ object AudioProtocol {
             DecodedAudioPacket(
                 sequence = seq,
                 sampleRate = if (sampleRate in 8_000..192_000) sampleRate else SAMPLE_RATE,
-                channels = if (channels in 1..2) channels else CHANNELS,
+                channels = channels,
                 isMuted = (flags and FLAG_MUTED) != 0,
                 isMulticast = (flags and FLAG_MULTICAST) != 0,
                 channelRole = channelRole,

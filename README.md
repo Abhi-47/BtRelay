@@ -2,7 +2,15 @@
 
 **BtRelay** turns your Android phones, tablets, and Bluetooth speakers into a low-latency **wireless multi-device surround system** over Wi-Fi — with **no root or Magisk module required**.
 
-## What's New in v1.1.0
+## What's New in v1.2.0
+
+- **Stream Bitrate / Quality Selector (Fixes Clipping on Older Devices):** Choose `High (1536 kbps / 48 kHz)`, `Balanced (1024 kbps / 32 kHz)`, `Low (768 kbps / 24 kHz)`, or `Ultra Low (512 kbps / 16 kHz)` on the Host **Relay** tab. Mono speaker roles (`FL`, `FR`, `C`, `LFE`, `SL`, `SR`, `RL`, `RR`) now transmit as **1-channel PCM**, halving Wi-Fi bitrate again (`256–768 kbps`)!
+- **Soft-Knee Anti-Clipping Limiter:** Smooth limiter in `AudioMath` and `SurroundSplitter` prevents harsh digital clipping/crackling on older DACs, bass-heavy tracks, or boosted gain.
+- **Subwoofer Only Mode:** One-tap **Subwoofer Only** (`SUB`) mode isolates pure 120 Hz low-pass bass (LFE) across the Host and all receivers with a dedicated LFE meter.
+- **Host Phone as a Receiver:** The **Host Plays** channel selector is always visible inside **Output Routing** so the Host phone itself can output any chosen channel (`All`, `FL`, `FR`, `C`, `LFE`, `SL`, `SR`, `RL`, `RR`, pairs) to its speaker or Bluetooth headset.
+- **Hotspot Auto-Discovery Probe (`BTRP`):** Projector Sender now probes the Wi-Fi gateway (mobile hotspot host) and subnet broadcast on UDP `:5006`, and Host replies directly with `BTRD`, so auto-detection works even on isolated phone hotspots (`10.x.x.x`). Also fixed the duplicate `"LIVE: LIVE"` label.
+
+## Previously in v1.1.0
 
 - **Virtual 5.1 & 7.1 Host-Side Surround Splitter:** Your projector or PC sends full 48 kHz stereo audio over Wi-Fi once. The **Host** phone splits it in real time into **FL, FR, C (dialogue), LFE (120 Hz bass), SL, SR** (5.1) or **+ RL, RR** (7.1) using zero-allocation Mid/Side + Butterworth crossover + Haas delay DSP.
 - **Per-Receiver Speaker Role Selection:** Every receiver phone picks the exact channel it wants (`All`, `FL`, `FR`, `C`, `LFE`, `SL`, `SR`, `RL`, `RR`, `FL+FR`, `SL+SR`, `RL+RR`) in the **Receiver** tab, with instant live switching and host-side override dropdowns in **Devices**.

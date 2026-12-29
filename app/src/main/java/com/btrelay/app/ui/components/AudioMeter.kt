@@ -69,10 +69,10 @@ fun SurroundLevelMeter(
     isMuted: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val labels = if (mode == SurroundMode.SURROUND_7_1) {
-        listOf("FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR")
-    } else {
-        listOf("FL", "FR", "C", "LFE", "SL", "SR")
+    val labels = when (mode) {
+        SurroundMode.SURROUND_7_1 -> listOf("FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR")
+        SurroundMode.SUBWOOFER_ONLY -> listOf("LFE")
+        else -> listOf("FL", "FR", "C", "LFE", "SL", "SR")
     }
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         labels.forEachIndexed { idx, label ->

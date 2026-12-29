@@ -201,6 +201,7 @@ private fun BtRelayRoot(controller: RelayController) {
                 state = state,
                 onSelectInput = controller::selectInput,
                 onSelectLatency = controller::selectLatency,
+                onSelectStreamQuality = controller::selectStreamQuality,
                 onSelectSurroundMode = controller::selectSurroundMode,
                 onSelectHostLocalChannel = controller::selectHostLocalChannel,
                 onSelectAudioInput = controller::selectAudioInputDevice,

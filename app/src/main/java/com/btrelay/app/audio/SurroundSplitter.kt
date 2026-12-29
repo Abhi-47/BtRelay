@@ -199,6 +199,7 @@ class SurroundSplitter {
         val alpha = envAlpha
         val delayCap = maxDelaySamples
         val is7_1 = mode == SurroundMode.SURROUND_7_1
+        val isSubOnly = mode == SurroundMode.SUBWOOFER_ONLY
 
         for (i in 0 until frameCount) {
             val rawL = ((stereoPcm[idx + 1].toInt() shl 8) or (stereoPcm[idx].toInt() and 0xFF)).toShort().toInt()
@@ -207,46 +208,51 @@ class SurroundSplitter {
 
             val l = rawL / 32768f
             val r = rawR / 32768f
-
             val mid = 0.5f * (l + r)
+
+            // LFE: low-passed mono bass (120 Hz Butterworth) with soft-knee limiter to prevent clipping.
+            val lfe = softLimit(lfeLpf.process(mid) * 1.1f)
+            if (isSubOnly) {
+                lfeBuf[i] = floatToShort(lfe)
+                levelAccum[CH_LFE] += lfe * lfe
+                continue
+            }
+
             val side = 0.5f * (l - r)
 
             envMid += alpha * (abs(mid) - envMid)
             envSide += alpha * (abs(side) - envSide)
             val centerMask = (envMid / (envMid + envSide + 0.0005f)).coerceIn(0.1f, 1.0f)
 
-            // LFE: low-passed mono bass (120 Hz Butterworth).
-            val lfe = clamp1(lfeLpf.process(mid) * 1.25f)
-
             // Center: crossover high-pass above 120 Hz, gently steered toward correlated mid/dialogue.
             val midVocal = centerLpf.process(centerHpf.process(mid))
-            val c = clamp1(midVocal * (0.35f + 0.85f * centerMask))
+            val c = softLimit(midVocal * (0.32f + 0.78f * centerMask))
 
             // Front L / R: gently trimmed below 100 Hz and minus part of steered center for wider stage.
             val lHp = flHpf.process(l)
             val rHp = frHpf.process(r)
-            val fl = clamp1(lHp - 0.45f * c)
-            val fr = clamp1(rHp - 0.45f * c)
+            val fl = softLimit(lHp - 0.45f * c)
+            val fr = softLimit(rHp - 0.45f * c)
 
             // Surround ambience derived from side/difference energy + slight directional anchor.
-            val sDriveL = slLpf.process(slHpf.process(side * 1.05f + 0.15f * lHp * (1f - centerMask)))
-            val sDriveR = srLpf.process(srHpf.process(-side * 1.05f + 0.15f * rHp * (1f - centerMask)))
+            val sDriveL = slLpf.process(slHpf.process(side * 1.0f + 0.15f * lHp * (1f - centerMask)))
+            val sDriveR = srLpf.process(srHpf.process(-side * 1.0f + 0.15f * rHp * (1f - centerMask)))
 
             delayL[delayWritePos] = sDriveL
             delayR[delayWritePos] = sDriveR
 
             var sideRead = delayWritePos - sideDelaySamples
             if (sideRead < 0) sideRead += delayCap
-            val sl = clamp1(delayL[sideRead])
-            val sr = clamp1(delayR[sideRead])
+            val sl = softLimit(delayL[sideRead])
+            val sr = softLimit(delayR[sideRead])
 
             var rl = 0f
             var rr = 0f
             if (is7_1) {
                 var rearRead = delayWritePos - rearDelaySamples
                 if (rearRead < 0) rearRead += delayCap
-                rl = clamp1(rlLpf.process(delayL[rearRead]) * 0.95f)
-                rr = clamp1(rrLpf.process(delayR[rearRead]) * 0.95f)
+                rl = softLimit(rlLpf.process(delayL[rearRead]) * 0.9f)
+                rr = softLimit(rrLpf.process(delayR[rearRead]) * 0.9f)
             }
 
             delayWritePos++
@@ -334,12 +340,7 @@ class SurroundSplitter {
 
     fun getLevelsSnapshot(): FloatArray = levelsSnapshot
 
-    private fun clamp1(v: Float): Float = when {
-        v.isNaN() -> 0f
-        v > 1f -> 1f
-        v < -1f -> -1f
-        else -> v
-    }
+    private fun softLimit(v: Float): Float = AudioMath.softLimit(v)
 
     private fun floatToShort(v: Float): Short = (v * 32767f).toInt().coerceIn(-32768, 32767).toShort()
 }

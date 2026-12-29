@@ -143,6 +143,20 @@ class SenderService : Service() {
             return map.values.toList()
         }
 
+        private fun getGatewayIpv4(context: Context): String? {
+            return runCatching {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                val gw = wm?.dhcpInfo?.gateway ?: 0
+                if (gw == 0) return@runCatching null
+                val b1 = gw and 0xFF
+                val b2 = (gw ushr 8) and 0xFF
+                val b3 = (gw ushr 16) and 0xFF
+                val b4 = (gw ushr 24) and 0xFF
+                "$b1.$b2.$b3.$b4"
+            }.getOrNull()
+        }
+
         private fun isLocalIpv4(ip: String): Boolean {
             return runCatching {
                 val nis = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
@@ -606,6 +620,7 @@ class SenderService : Service() {
     }
 
     private fun startHostDiscoveryThread() {
+        val probeBytes = "BTRP".toByteArray(StandardCharsets.UTF_8)
         hostDiscoveryThread = Thread({
             try {
                 val sock = MulticastSocket(null).apply {
@@ -615,9 +630,43 @@ class SenderService : Service() {
                 hostDiscoverySocket = sock
                 val buf = ByteArray(512)
                 val pkt = DatagramPacket(buf, buf.size)
+                var lastProbeMs = 0L
+                sock.soTimeout = 1500
                 while (running.get()) {
+                    val now = System.currentTimeMillis()
+                    if (discoveredHostTarget == null && directTarget == null && now - lastProbeMs >= 2000L) {
+                        lastProbeMs = now
+                        val tx = txSocket
+                        if (tx != null) {
+                            // Probe gateway (Android hotspot host), saved IP, and subnet broadcasts
+                            // so Projector finds Host even when hotspot AP blocks UDP broadcasts.
+                            val candidates = linkedSetOf<String>()
+                            getGatewayIpv4(this@SenderService)?.let { candidates.add(it) }
+                            runCatching {
+                                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                    .getString(PREF_LAST_HOST_IP, null)
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { candidates.add(it) }
+                            }
+                            for (ip in candidates) {
+                                runCatching {
+                                    val addr = InetAddress.getByName(ip)
+                                    tx.send(DatagramPacket(probeBytes, probeBytes.size, addr, DEFAULT_CONTROL_PORT))
+                                }
+                            }
+                            for (bcast in getBroadcastAddresses()) {
+                                runCatching {
+                                    tx.send(DatagramPacket(probeBytes, probeBytes.size, bcast, DEFAULT_CONTROL_PORT))
+                                }
+                            }
+                        }
+                    }
                     pkt.length = buf.size
-                    sock.receive(pkt)
+                    try {
+                        sock.receive(pkt)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    }
                     val senderAddr = pkt.address ?: continue
                     val ip = senderAddr.hostAddress ?: continue
                     if (isLocalIpv4(ip)) continue
@@ -679,9 +728,11 @@ class SenderService : Service() {
                 val dt = directTarget
                 val autoHost = discoveredHostTarget
                 val autoName = discoveredHostName
+                val gwHint = getGatewayIpv4(this@SenderService)
                 val targetDesc = when {
                     dt != null -> "Manual Host ${dt.first.hostAddress}:${dt.second} + ${receivers.size} direct Rx"
                     autoHost != null -> "Auto Host ${autoName ?: ""} (${autoHost.first.hostAddress}:${autoHost.second}) + ${receivers.size} direct Rx".trim()
+                    gwHint != null -> "Searching for Host (Relay tab) • ${receivers.size} direct Rx • Hotspot tip: $gwHint"
                     else -> "Searching for BtRelay Host (UDP :5004) • ${receivers.size} direct Rx"
                 }
                 val totalTargets = receivers.size + if (dt != null || autoHost != null) 1 else 0

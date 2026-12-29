@@ -77,6 +77,12 @@ enum class SurroundMode(
         label = "Virtual 7.1",
         shortLabel = "7.1",
         description = "Host splits full stereo into FL, FR, Center, LFE (bass), SL, SR, RL, and RR."
+    ),
+    SUBWOOFER_ONLY(
+        code = "SUB",
+        label = "Subwoofer Only",
+        shortLabel = "Sub",
+        description = "Pure 120 Hz low-pass bass-only mode — turns every device into a wireless subwoofer."
     );
 
     companion object {
@@ -85,6 +91,18 @@ enum class SurroundMode(
             return entries.firstOrNull { it.code.equals(normalized, ignoreCase = true) } ?: STEREO
         }
     }
+}
+
+enum class StreamQuality(
+    val label: String,
+    val shortLabel: String,
+    val targetSampleRate: Int,
+    val stereoKbps: Int
+) {
+    HIGH("High • 1536 kbps (48 kHz)", "1536k", 48_000, 1536),
+    BALANCED("Balanced • 1024 kbps (32 kHz)", "1024k", 32_000, 1024),
+    LOW("Low • 768 kbps (24 kHz)", "768k", 24_000, 768),
+    ULTRA_LOW("Ultra Low • 512 kbps (16 kHz)", "512k", 16_000, 512)
 }
 
 enum class ChannelRole(
@@ -114,6 +132,7 @@ enum class ChannelRole(
      */
     fun resolveFor(mode: SurroundMode): ChannelRole = when (mode) {
         SurroundMode.STEREO -> FULL_STEREO
+        SurroundMode.SUBWOOFER_ONLY -> LFE
         SurroundMode.SURROUND_5_1 -> when (this) {
             REAR_LEFT -> SURROUND_LEFT
             REAR_RIGHT -> SURROUND_RIGHT
@@ -135,6 +154,7 @@ enum class ChannelRole(
 
         fun availableFor(mode: SurroundMode): List<ChannelRole> = when (mode) {
             SurroundMode.STEREO -> listOf(FULL_STEREO)
+            SurroundMode.SUBWOOFER_ONLY -> listOf(LFE)
             SurroundMode.SURROUND_5_1 -> entries.filter { !it.requires7_1 }
             SurroundMode.SURROUND_7_1 -> entries.toList()
         }
@@ -230,6 +250,7 @@ data class RelayUiState(
     val mode: RelayMode = RelayMode.IDLE,
     val selectedInput: InputSource = InputSource.WIFI_UDP,
     val latencyPreset: LatencyPreset = LatencyPreset.BALANCED,
+    val streamQuality: StreamQuality = StreamQuality.HIGH,
     val surroundMode: SurroundMode = SurroundMode.STEREO,
     val hostLocalChannel: ChannelRole = ChannelRole.FULL_STEREO,
     val receiverChannelRole: ChannelRole = ChannelRole.FULL_STEREO,

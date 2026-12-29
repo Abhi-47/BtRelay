@@ -130,7 +130,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "BtRelay Projector Sender v1.1.0"
+            text = "BtRelay Projector Sender v1.2.0"
             setTextColor(Color.parseColor("#FFFFFF"))
             setTypeface(null, Typeface.BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
@@ -426,7 +426,7 @@ class MainActivity : Activity() {
     }
 
     private fun render(snap: SenderService.Snapshot) {
-        statusView.text = if (snap.running) "LIVE: ${snap.status}" else snap.status
+        statusView.text = if (snap.running && !snap.status.startsWith("LIVE")) "LIVE: ${snap.status}" else snap.status
         statusView.setTextColor(Color.parseColor(if (snap.running) "#34D399" else "#38BDF8"))
         val ip = if (snap.localIp.contains(".")) snap.localIp else SenderService.getLocalIpv4()
         metricsView.text = "Projector IP: $ip  •  Targets: ${snap.receivers}  •  ${snap.kbps} kbps  •  ${snap.packetsOut} tx\n${snap.targetInfo}"

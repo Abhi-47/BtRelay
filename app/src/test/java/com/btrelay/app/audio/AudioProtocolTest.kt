@@ -52,6 +52,25 @@ class AudioProtocolTest {
         assertFalse(dec44.isMuted)
         assertTrue(dec44.isMulticast)
         assertEquals(com.btrelay.app.model.ChannelRole.CENTER, dec44.channelRole)
+
+        val monoPcm = ByteArray(256 * 2) { i -> (i % 97).toByte() }
+        val monoLen = AudioProtocol.encodeAudioPacket(
+            sequence = 99,
+            pcm = monoPcm,
+            offset = 0,
+            length = monoPcm.size,
+            isMuted = false,
+            outBuffer = out,
+            sampleRate = 24_000,
+            channels = 1,
+            channelRole = com.btrelay.app.model.ChannelRole.LFE
+        )
+        val decMono = AudioProtocol.decodeAudioPacket(out, monoLen)
+        assertNotNull(decMono)
+        assertEquals(1, decMono!!.channels)
+        assertEquals(24_000, decMono.sampleRate)
+        assertEquals(com.btrelay.app.model.ChannelRole.LFE, decMono.channelRole)
+        assertArrayEquals(monoPcm, decMono.pcmBytes)
     }
 
     @Test

@@ -58,6 +58,8 @@ class WifiAudioReceiver(
     @Volatile private var lastMulticastPacketMs: Long = 0L
     @Volatile private var lastPacketMuted: Boolean = false
     @Volatile private var activeChannelFromHost: ChannelRole = ChannelRole.FULL_STEREO
+    @Volatile private var lastSampleRate: Int = AudioProtocol.SAMPLE_RATE
+    @Volatile private var lastChannels: Int = AudioProtocol.CHANNELS
     @Volatile private var latestLeft = 0f
     @Volatile private var latestRight = 0f
     @Volatile private var lastPacketMs = 0L
@@ -277,6 +279,7 @@ class WifiAudioReceiver(
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         try {
             val rxBuf = ByteArray(4096)
+            val monoExpandBuf = ByteArray(8192)
             val pkt = DatagramPacket(rxBuf, rxBuf.size)
 
             while (isReceiving) {
@@ -288,6 +291,7 @@ class WifiAudioReceiver(
                 // Zero-copy, zero-allocation header parse straight from rxBuf to avoid GC jitter.
                 val seq: Int
                 val sampleRate: Int
+                val pktChannels: Int
                 val remoteMuted: Boolean
                 val isMcastPkt: Boolean
                 val pktChannelRole: ChannelRole
@@ -296,7 +300,10 @@ class WifiAudioReceiver(
 
                 if (AudioProtocol.hasMagicHeader(rxBuf, len)) {
                     val rawPayloadLen = len - AudioProtocol.HEADER_SIZE
-                    val aligned = rawPayloadLen - (rawPayloadLen % AudioProtocol.FRAME_BYTES_PER_SAMPLE_PAIR)
+                    val rawCh = rxBuf[10].toInt() and 0xFF
+                    pktChannels = if (rawCh == 1) 1 else AudioProtocol.CHANNELS
+                    val frameBytes = pktChannels * AudioProtocol.BYTES_PER_SAMPLE
+                    val aligned = rawPayloadLen - (rawPayloadLen % frameBytes)
                     if (aligned <= 0) continue
                     seq = ((rxBuf[4].toInt() and 0xFF) shl 24) or
                         ((rxBuf[5].toInt() and 0xFF) shl 16) or
@@ -317,6 +324,7 @@ class WifiAudioReceiver(
                     if (aligned <= 0) continue
                     seq = -1
                     sampleRate = AudioProtocol.SAMPLE_RATE
+                    pktChannels = AudioProtocol.CHANNELS
                     remoteMuted = false
                     isMcastPkt = false
                     pktChannelRole = ChannelRole.FULL_STEREO
@@ -340,21 +348,36 @@ class WifiAudioReceiver(
                 lastPacketMs = System.currentTimeMillis()
                 lastPacketMuted = remoteMuted
                 activeChannelFromHost = pktChannelRole
+                lastSampleRate = sampleRate
+                lastChannels = pktChannels
                 bytesWindow.addAndGet(payloadLen.toLong())
+
+                val playBuf: ByteArray
+                val playOffset: Int
+                val playLen: Int
+                if (pktChannels == 1) {
+                    playLen = AudioMath.monoToStereoPcm16(rxBuf, payloadOffset, payloadLen, monoExpandBuf)
+                    playBuf = monoExpandBuf
+                    playOffset = 0
+                } else {
+                    playBuf = rxBuf
+                    playOffset = payloadOffset
+                    playLen = payloadLen
+                }
 
                 val effectiveMuted = isMuted || remoteMuted
                 val localGain = gain
                 if (localGain == 1.0f && !effectiveMuted) {
                     // Push audio to AudioTrack FIRST for minimal jitter, then update VU meter.
-                    localPlayer.write(rxBuf, payloadOffset, payloadLen, sampleRate)
-                    val levels = AudioMath.applyGainAndMeasureStereoRms(rxBuf, payloadLen, 1.0f, false, payloadOffset)
+                    localPlayer.write(playBuf, playOffset, playLen, sampleRate)
+                    val levels = AudioMath.applyGainAndMeasureStereoRms(playBuf, playLen, 1.0f, false, playOffset)
                     latestLeft = (latestLeft * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
                     latestRight = (latestRight * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
                 } else {
-                    val levels = AudioMath.applyGainAndMeasureStereoRms(rxBuf, payloadLen, localGain, effectiveMuted, payloadOffset)
+                    val levels = AudioMath.applyGainAndMeasureStereoRms(playBuf, playLen, localGain, effectiveMuted, playOffset)
                     latestLeft = (latestLeft * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
                     latestRight = (latestRight * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
-                    localPlayer.write(rxBuf, payloadOffset, payloadLen, sampleRate)
+                    localPlayer.write(playBuf, playOffset, playLen, sampleRate)
                 }
             }
         } catch (e: Exception) {
@@ -411,12 +434,13 @@ class WifiAudioReceiver(
             val idleMs = now - lastPacketMs
             val transport = if (multicastVerified) "Multicast" else "Unicast"
             val roleLabel = activeChannelFromHost.shortLabel
+            val fmtLabel = "${lastSampleRate / 1000} kHz ${if (lastChannels == 1) "mono" else "stereo"}"
             val status = when {
                 packetsIn.get() == 0L -> "Joined $hostIp — waiting for audio packets..."
                 idleMs > 3_000L -> "No packets from $hostIp (${idleMs / 1000}s)"
                 lastPacketMuted -> "Connected to $hostIp (Host is muted)"
-                activeChannelFromHost == ChannelRole.FULL_STEREO -> "Streaming from $hostIp ($transport • All)"
-                else -> "Playing $roleLabel from $hostIp ($transport)"
+                activeChannelFromHost == ChannelRole.FULL_STEREO -> "Streaming $fmtLabel from $hostIp ($transport • All)"
+                else -> "Playing $roleLabel ($fmtLabel) from $hostIp ($transport)"
             }
             onStats(
                 AudioStats(
