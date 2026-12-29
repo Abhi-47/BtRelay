@@ -151,7 +151,7 @@ class TvHomeActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(20) }
         }
-        val quickActions = listOf(
+        val quickActions: List<Pair<String, () -> Unit>> = listOf(
             "HDMI / Source" to { openSource() },
             "Wi-Fi" to { safeStart(Intent(Settings.ACTION_WIFI_SETTINGS)) },
             "Bluetooth" to { safeStart(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
