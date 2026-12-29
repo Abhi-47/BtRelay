@@ -12,9 +12,12 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
@@ -74,6 +77,8 @@ class SenderService : Service() {
         const val CHANNEL_ID = "btrelay_sender_channel"
         const val NOTIF_ID = 2001
         const val ACTION_START = "com.btrelay.sender.START"
+        const val ACTION_START_SUBMIX = "com.btrelay.sender.START_SUBMIX"
+        const val ACTION_START_MIC = "com.btrelay.sender.START_MIC"
         const val ACTION_START_TONE = "com.btrelay.sender.START_TONE"
         const val ACTION_STOP = "com.btrelay.sender.STOP"
         const val EXTRA_RESULT_CODE = "result_code"
@@ -81,6 +86,11 @@ class SenderService : Service() {
         const val EXTRA_TARGET = "target_host"
         const val PREFS_NAME = "btrelay_sender_prefs"
         const val PREF_LAST_HOST_IP = "last_host_ip"
+        const val PREF_LAST_MODE = "last_capture_mode"
+        private const val MODE_NONE = "none"
+        private const val MODE_SUBMIX = "submix"
+        private const val MODE_MIC = "mic"
+        private const val MODE_TONE = "tone"
 
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
@@ -226,37 +236,83 @@ class SenderService : Service() {
         getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
     }
 
+    private fun saveMode(mode: String) {
+        runCatching {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_LAST_MODE, mode)
+                .apply()
+        }
+    }
+
+    private fun getSavedMode(): String =
+        runCatching {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_LAST_MODE, MODE_NONE) ?: MODE_NONE
+        }.getOrDefault(MODE_NONE)
+
+    private fun startFgsSafe(text: String, preferredType: Int) {
+        runCatching {
+            startForeground(NOTIF_ID, buildNotification(text), preferredType)
+        }.onFailure {
+            runCatching {
+                startForeground(NOTIF_ID, buildNotification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            }.onFailure {
+                runCatching { startForeground(NOTIF_ID, buildNotification(text)) }
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        // If Android's low-memory killer restarts the service while VLC was running,
+        // auto-resume the last non-MediaProjection mode cleanly.
+        if (intent == null) {
+            val savedMode = getSavedMode()
+            val savedTarget = runCatching {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(PREF_LAST_HOST_IP, "").orEmpty()
+            }.getOrDefault("")
+            return when (savedMode) {
+                MODE_SUBMIX -> {
+                    startAudioRecordMode(savedTarget, allowMicFallback = false)
+                    START_STICKY
+                }
+                MODE_MIC -> {
+                    startAudioRecordMode(savedTarget, allowMicFallback = true)
+                    START_STICKY
+                }
+                MODE_TONE -> {
+                    startToneMode(savedTarget)
+                    START_STICKY
+                }
+                else -> START_NOT_STICKY
+            }
+        }
+
+        if (intent.action == ACTION_STOP) {
+            saveMode(MODE_NONE)
             stopStreaming("Stopped")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        if (intent?.action == ACTION_START_TONE) {
+        if (intent.action == ACTION_START_SUBMIX) {
             val rawTarget = intent.getStringExtra(EXTRA_TARGET).orEmpty()
-            stopStreaming("Starting test tone...")
-            acquireLocks()
-            runCatching {
-                startForeground(
-                    NOTIF_ID,
-                    buildNotification("Sending Wi-Fi test tone..."),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
-            }.onFailure {
-                runCatching { startForeground(NOTIF_ID, buildNotification("Sending Wi-Fi test tone...")) }
-            }
-            running.set(true)
-            packetsOut.set(0L)
-            bytesWindow.set(0L)
-            seq.set(0)
-            receivers.clear()
-            startNetworkAndLoop(rawTarget, projection = null, testTone = true)
-            return START_STICKY
+            return startAudioRecordMode(rawTarget, allowMicFallback = false)
         }
 
-        if (intent?.action != ACTION_START) {
+        if (intent.action == ACTION_START_MIC) {
+            val rawTarget = intent.getStringExtra(EXTRA_TARGET).orEmpty()
+            return startAudioRecordMode(rawTarget, allowMicFallback = true)
+        }
+
+        if (intent.action == ACTION_START_TONE) {
+            val rawTarget = intent.getStringExtra(EXTRA_TARGET).orEmpty()
+            return startToneMode(rawTarget)
+        }
+
+        if (intent.action != ACTION_START) {
             return START_NOT_STICKY
         }
 
@@ -334,11 +390,51 @@ class SenderService : Service() {
             return START_NOT_STICKY
         }
 
-        startNetworkAndLoop(rawTarget, projection = projection, testTone = false)
+        startNetworkAndLoop(rawTarget, projection = projection, mode = "projection")
         return START_STICKY
     }
 
-    private fun startNetworkAndLoop(rawTarget: String, projection: MediaProjection?, testTone: Boolean) {
+    private fun startToneMode(rawTarget: String): Int {
+        stopStreaming("Starting test tone...")
+        saveMode(MODE_TONE)
+        acquireLocks()
+        startFgsSafe("Sending Wi-Fi test tone...", ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        running.set(true)
+        packetsOut.set(0L)
+        bytesWindow.set(0L)
+        seq.set(0)
+        receivers.clear()
+        startNetworkAndLoop(rawTarget, projection = null, mode = MODE_TONE)
+        return START_STICKY
+    }
+
+    private fun startAudioRecordMode(rawTarget: String, allowMicFallback: Boolean): Int {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            updateStatusAndEmit("RECORD_AUDIO permission required.", false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        stopStreaming(if (allowMicFallback) "Starting mic fallback..." else "Probing internal submix/loopback...")
+        saveMode(if (allowMicFallback) MODE_MIC else MODE_SUBMIX)
+        acquireLocks()
+        startFgsSafe(
+            if (allowMicFallback) "Streaming via mic fallback..." else "Streaming projector internal audio...",
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+        )
+        running.set(true)
+        packetsOut.set(0L)
+        bytesWindow.set(0L)
+        seq.set(0)
+        receivers.clear()
+        startNetworkAndLoop(rawTarget, projection = null, mode = if (allowMicFallback) MODE_MIC else MODE_SUBMIX)
+        return START_STICKY
+    }
+
+    private fun startNetworkAndLoop(rawTarget: String, projection: MediaProjection?, mode: String) {
         val parsedTarget = parseTarget(rawTarget)
         val targetThread = Thread({
             directTarget = parsedTarget?.let { (host, port) ->
@@ -374,10 +470,14 @@ class SenderService : Service() {
             startHostDiscoveryThread()
             startBeaconThread()
             startStatsThread()
-            if (testTone || projection == null) {
-                runTestToneLoop()
-            } else {
-                runCaptureLoop(projection)
+            when (mode) {
+                MODE_TONE -> runTestToneLoop()
+                MODE_SUBMIX -> runAudioRecordLoop(allowMicFallback = false)
+                MODE_MIC -> runAudioRecordLoop(allowMicFallback = true)
+                else -> {
+                    if (projection != null) runCaptureLoop(projection)
+                    else runAudioRecordLoop(allowMicFallback = false)
+                }
             }
         }, "BtRelaySenderCapture")
         captureThread = targetThread
@@ -457,6 +557,202 @@ class SenderService : Service() {
             } else if (waitMs < -50) {
                 nextTickNs = System.nanoTime()
             }
+        }
+    }
+
+    /**
+     * Dialog-free capture path for stripped Android TV/projector ROMs (like Hi3751V350/ZUI):
+     * 1. Probes MediaRecorder.AudioSource.REMOTE_SUBMIX (8) — works on permissive/debug builds.
+     * 2. Probes non-mic hardware loopback/line/HDMI/USB input devices via AudioManager.
+     * 3. Only uses microphone if [allowMicFallback] is explicitly true.
+     */
+    @SuppressLint("MissingPermission")
+    private fun runAudioRecordLoop(allowMicFallback: Boolean) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val errors = mutableListOf<String>()
+
+        data class Candidate(val label: String, val audioSource: Int, val device: AudioDeviceInfo?)
+        val candidates = mutableListOf<Candidate>()
+
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val inputs = am?.getDevices(AudioManager.GET_DEVICES_INPUTS).orEmpty()
+
+        if (!allowMicFallback) {
+            // 1. Direct REMOTE_SUBMIX (integer 8) captures all internal media without MediaProjection.
+            val submixDev = inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX }
+            candidates.add(Candidate("REMOTE_SUBMIX", MediaRecorder.AudioSource.REMOTE_SUBMIX, submixDev))
+
+            // 2. Hardware loopback / line-in / HDMI / USB capture devices exposed by projector HAL.
+            inputs.filter {
+                it.type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+                    it.type == AudioDeviceInfo.TYPE_LINE_DIGITAL ||
+                    it.type == AudioDeviceInfo.TYPE_HDMI ||
+                    it.type == AudioDeviceInfo.TYPE_HDMI_ARC ||
+                    it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }.forEach { dev ->
+                candidates.add(Candidate("Input:${dev.productName ?: dev.type}", MediaRecorder.AudioSource.DEFAULT, dev))
+            }
+        } else {
+            candidates.add(Candidate("MIC (fallback)", MediaRecorder.AudioSource.MIC, null))
+            candidates.add(Candidate("DEFAULT (fallback)", MediaRecorder.AudioSource.DEFAULT, null))
+        }
+
+        var chosenRecord: AudioRecord? = null
+        var chosenLabel = ""
+        var chosenRate = SAMPLE_RATE
+        var chosenChannels = CHANNELS
+
+        outer@ for (cand in candidates) {
+            for (rate in intArrayOf(SAMPLE_RATE, 44_100)) {
+                for (ch in intArrayOf(CHANNELS, 1)) {
+                    val chMask = if (ch == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
+                    val minBuf = AudioRecord.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                    if (minBuf <= 0) continue
+                    val bufSize = ((64 * rate * ch * 2) / 1000).coerceAtLeast(minBuf).coerceAtLeast(PAYLOAD_BYTES * 2)
+                    val rec = try {
+                        AudioRecord(cand.audioSource, rate, chMask, AudioFormat.ENCODING_PCM_16BIT, bufSize)
+                    } catch (e: Exception) {
+                        errors.add("${cand.label}: ${e.javaClass.simpleName}")
+                        continue
+                    }
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        rec.release()
+                        errors.add("${cand.label} ${rate / 1000}k/${ch}ch: init failed")
+                        continue
+                    }
+                    if (cand.device != null) {
+                        runCatching { rec.setPreferredDevice(cand.device) }
+                    }
+                    val started = try {
+                        rec.startRecording()
+                        rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    } catch (e: Exception) {
+                        errors.add("${cand.label}: ${e.javaClass.simpleName}")
+                        false
+                    }
+                    if (!started) {
+                        runCatching { rec.release() }
+                        continue
+                    }
+                    chosenRecord = rec
+                    chosenLabel = cand.label
+                    chosenRate = rate
+                    chosenChannels = ch
+                    break@outer
+                }
+            }
+        }
+
+        val record = chosenRecord
+        if (record == null) {
+            val detail = errors.distinct().take(3).joinToString(" | ").ifBlank { "no internal capture source available" }
+            saveMode(MODE_NONE)
+            stopStreaming("Submix blocked ($detail)")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        audioRecord = record
+        statusText = "LIVE ($chosenLabel • ${chosenRate / 1000} kHz)"
+        updateNotification(statusText)
+
+        val readBuf = ByteArray(if (chosenChannels == 2) PAYLOAD_BYTES else PAYLOAD_BYTES / 2)
+        val stereoBuf = ByteArray(PAYLOAD_BYTES)
+        val txBuf = ByteArray(HEADER_SIZE + PAYLOAD_BYTES)
+        txBuf[0] = 'B'.code.toByte()
+        txBuf[1] = 'T'.code.toByte()
+        txBuf[2] = 'R'.code.toByte()
+        txBuf[3] = '1'.code.toByte()
+        val scaledRate = chosenRate / 10
+        txBuf[8] = ((scaledRate ushr 8) and 0xFF).toByte()
+        txBuf[9] = (scaledRate and 0xFF).toByte()
+        txBuf[10] = CHANNELS.toByte()
+        txBuf[11] = 0
+        val txPkt = DatagramPacket(txBuf, 0)
+
+        var consecutiveReadErrors = 0
+        try {
+            while (running.get()) {
+                val read = record.read(readBuf, 0, readBuf.size)
+                if (read > 0) {
+                    consecutiveReadErrors = 0
+                    val srcPcm: ByteArray
+                    val aligned: Int
+                    if (chosenChannels == 2) {
+                        srcPcm = readBuf
+                        aligned = read - (read % FRAME_BYTES)
+                    } else {
+                        val samples = read / 2
+                        var outIdx = 0
+                        for (i in 0 until samples) {
+                            val lo = readBuf[i * 2]
+                            val hi = readBuf[i * 2 + 1]
+                            stereoBuf[outIdx] = lo
+                            stereoBuf[outIdx + 1] = hi
+                            stereoBuf[outIdx + 2] = lo
+                            stereoBuf[outIdx + 3] = hi
+                            outIdx += 4
+                        }
+                        srcPcm = stereoBuf
+                        aligned = outIdx
+                    }
+                    if (aligned <= 0) continue
+
+                    val s = seq.incrementAndGet()
+                    txBuf[4] = ((s ushr 24) and 0xFF).toByte()
+                    txBuf[5] = ((s ushr 16) and 0xFF).toByte()
+                    txBuf[6] = ((s ushr 8) and 0xFF).toByte()
+                    txBuf[7] = (s and 0xFF).toByte()
+                    System.arraycopy(srcPcm, 0, txBuf, HEADER_SIZE, aligned)
+                    val pktLen = HEADER_SIZE + aligned
+
+                    val sock = txSocket ?: break
+                    bytesWindow.addAndGet(aligned.toLong())
+
+                    val primaryHost = directTarget ?: discoveredHostTarget
+                    primaryHost?.let { (addr, port) ->
+                        try {
+                            txPkt.address = addr
+                            txPkt.port = port
+                            txPkt.length = pktLen
+                            sock.send(txPkt)
+                            packetsOut.incrementAndGet()
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    for (r in receivers.values) {
+                        try {
+                            txPkt.address = r.address
+                            txPkt.port = r.port
+                            txPkt.length = pktLen
+                            sock.send(txPkt)
+                            packetsOut.incrementAndGet()
+                        } catch (_: Exception) {
+                        }
+                    }
+                } else if (read == 0) {
+                    try { Thread.sleep(5) } catch (_: InterruptedException) { break }
+                } else {
+                    consecutiveReadErrors++
+                    if (consecutiveReadErrors >= 15) {
+                        saveMode(MODE_NONE)
+                        stopStreaming("Audio read failed ($chosenLabel err=$read)")
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        return
+                    }
+                    try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                }
+            }
+        } finally {
+            runCatching {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+                record.release()
+            }
+            if (audioRecord === record) audioRecord = null
         }
     }
 
