@@ -1,7 +1,9 @@
 package com.btrelay.sender
 
 import android.annotation.SuppressLint
+import android.content.AttributionSource
 import android.content.Context
+import android.content.ContextWrapper
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -70,7 +72,7 @@ object ShellCaptureMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        println("[BtRelayShell] Starting v1.2.3 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        println("[BtRelayShell] Starting v1.2.4 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
         val keepSpeaker = args.any { it == "--keep-speaker" }
         val hostArg = args.firstOrNull { !it.startsWith("--") && it.isNotBlank() }
 
@@ -151,10 +153,31 @@ object ShellCaptureMain {
             val atClass = Class.forName("android.app.ActivityThread")
             val systemMain = atClass.getMethod("systemMain").invoke(null)
             val sysCtx = atClass.getMethod("getSystemContext").invoke(systemMain) as Context
-            runCatching { sysCtx.createPackageContext("com.android.shell", 0) }.getOrDefault(sysCtx)
+            val pkgCtx = runCatching { sysCtx.createPackageContext("com.android.shell", 0) }.getOrDefault(sysCtx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                wrapShellContextApi31(pkgCtx)
+            } else {
+                object : ContextWrapper(pkgCtx) {
+                    override fun getPackageName(): String = "com.android.shell"
+                    override fun getOpPackageName(): String = "com.android.shell"
+                }
+            }
         }.onFailure { e ->
             println("[BtRelayShell] ActivityThread.systemMain failed: ${e.message}")
         }.getOrNull()
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.S)
+    private fun wrapShellContextApi31(pkgCtx: Context): Context {
+        return object : ContextWrapper(pkgCtx) {
+            override fun getPackageName(): String = "com.android.shell"
+            override fun getOpPackageName(): String = "com.android.shell"
+            override fun getAttributionSource(): AttributionSource {
+                return AttributionSource.Builder(Process.myUid())
+                    .setPackageName("com.android.shell")
+                    .build()
+            }
+        }
     }
 
     private data class CaptureHandle(
