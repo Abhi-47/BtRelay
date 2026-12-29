@@ -27,7 +27,7 @@
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
 
-    <!-- Privileged Bluetooth permission: granted ONLY when installed as priv-app on custom ROM / Magisk -->
+    <!-- Privileged Bluetooth permission: granted ONLY when installed as priv-app on custom ROM -->
     <uses-permission
         android:name="android.permission.BLUETOOTH_PRIVILEGED"
         tools:ignore="ProtectedPermissions" />

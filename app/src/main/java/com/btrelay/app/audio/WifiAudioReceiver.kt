@@ -5,6 +5,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Process
 import com.btrelay.app.model.AudioStats
+import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.DiscoveredHost
 import com.btrelay.app.model.LatencyPreset
 import kotlinx.coroutines.CoroutineScope
@@ -56,11 +57,22 @@ class WifiAudioReceiver(
     @Volatile private var multicastVerified: Boolean = false
     @Volatile private var lastMulticastPacketMs: Long = 0L
     @Volatile private var lastPacketMuted: Boolean = false
+    @Volatile private var activeChannelFromHost: ChannelRole = ChannelRole.FULL_STEREO
     @Volatile private var latestLeft = 0f
     @Volatile private var latestRight = 0f
     @Volatile private var lastPacketMs = 0L
+    @Volatile var requestedChannel: ChannelRole = ChannelRole.FULL_STEREO
     @Volatile var gain: Float = 1.0f
     @Volatile var isMuted: Boolean = false
+
+    fun updateRequestedChannel(role: ChannelRole) {
+        if (requestedChannel != role) {
+            requestedChannel = role
+            if (isReceiving) {
+                heartbeatWake.trySend(Unit)
+            }
+        }
+    }
 
     fun startHostDiscovery() {
         if (discoveryJob?.isActive == true) return
@@ -100,7 +112,8 @@ class WifiAudioReceiver(
                         streamPort = parsed.streamPort,
                         controlPort = parsed.controlPort,
                         inputSource = parsed.inputLabel,
-                        lastSeenMs = System.currentTimeMillis()
+                        lastSeenMs = System.currentTimeMillis(),
+                        surroundMode = parsed.surroundMode
                     )
                     pruneAndEmitHosts()
                 }
@@ -140,6 +153,7 @@ class WifiAudioReceiver(
         multicastVerified = false
         lastMulticastPacketMs = 0L
         lastPacketMuted = false
+        activeChannelFromHost = ChannelRole.FULL_STEREO
         dedup.reset()
         packetsIn.set(0)
         bytesWindow.set(0)
@@ -195,6 +209,7 @@ class WifiAudioReceiver(
         multicastVerified = false
         lastMulticastPacketMs = 0L
         lastPacketMuted = false
+        activeChannelFromHost = ChannelRole.FULL_STEREO
         dedup.reset()
 
         heartbeatJob?.cancel()
@@ -275,6 +290,7 @@ class WifiAudioReceiver(
                 val sampleRate: Int
                 val remoteMuted: Boolean
                 val isMcastPkt: Boolean
+                val pktChannelRole: ChannelRole
                 val payloadOffset: Int
                 val payloadLen: Int
 
@@ -291,6 +307,9 @@ class WifiAudioReceiver(
                     val flags = rxBuf[11].toInt() and 0xFF
                     remoteMuted = (flags and AudioProtocol.FLAG_MUTED) != 0
                     isMcastPkt = (flags and AudioProtocol.FLAG_MULTICAST) != 0
+                    pktChannelRole = ChannelRole.fromWireId(
+                        (flags and AudioProtocol.FLAG_CHANNEL_MASK) ushr AudioProtocol.FLAG_CHANNEL_SHIFT
+                    )
                     payloadOffset = AudioProtocol.HEADER_SIZE
                     payloadLen = aligned
                 } else {
@@ -300,6 +319,7 @@ class WifiAudioReceiver(
                     sampleRate = AudioProtocol.SAMPLE_RATE
                     remoteMuted = false
                     isMcastPkt = false
+                    pktChannelRole = ChannelRole.FULL_STEREO
                     payloadOffset = 0
                     payloadLen = aligned
                 }
@@ -319,6 +339,7 @@ class WifiAudioReceiver(
                 packetsIn.incrementAndGet()
                 lastPacketMs = System.currentTimeMillis()
                 lastPacketMuted = remoteMuted
+                activeChannelFromHost = pktChannelRole
                 bytesWindow.addAndGet(payloadLen.toLong())
 
                 val effectiveMuted = isMuted || remoteMuted
@@ -354,7 +375,8 @@ class WifiAudioReceiver(
                 clientName = clientName,
                 listenPort = streamPort,
                 joinedMulticast = joinedStreamMulticast,
-                multicastVerified = multicastVerified
+                multicastVerified = multicastVerified,
+                requestedChannel = requestedChannel
             )
             try {
                 DatagramSocket().use { sock ->
@@ -388,11 +410,13 @@ class WifiAudioReceiver(
 
             val idleMs = now - lastPacketMs
             val transport = if (multicastVerified) "Multicast" else "Unicast"
+            val roleLabel = activeChannelFromHost.shortLabel
             val status = when {
                 packetsIn.get() == 0L -> "Joined $hostIp — waiting for audio packets..."
                 idleMs > 3_000L -> "No packets from $hostIp (${idleMs / 1000}s)"
                 lastPacketMuted -> "Connected to $hostIp (Host is muted)"
-                else -> "Streaming from $hostIp ($transport)"
+                activeChannelFromHost == ChannelRole.FULL_STEREO -> "Streaming from $hostIp ($transport • All)"
+                else -> "Playing $roleLabel from $hostIp ($transport)"
             }
             onStats(
                 AudioStats(
@@ -401,7 +425,8 @@ class WifiAudioReceiver(
                     packetsIn = packetsIn.get(),
                     bitrateKbps = kbps,
                     activeInputLabel = "Wi-Fi Rx",
-                    statusMessage = status
+                    statusMessage = status,
+                    activeChannelRole = activeChannelFromHost
                 )
             )
         }

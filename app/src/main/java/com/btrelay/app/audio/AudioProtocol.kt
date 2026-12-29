@@ -12,18 +12,18 @@ import java.nio.charset.StandardCharsets
  *   4..7   uint32 sequence number (big-endian)
  *   8..9   uint16 sample rate / 10 (e.g., 4800 => 48000 Hz, 4410 => 44100 Hz)
  *   10     uint8 channels (2 = stereo)
- *   11     uint8 flags (bit 0 = muted, bit 1 = sent via multicast)
+ *   11     uint8 flags (bit 0 = muted, bit 1 = sent via multicast, bits 2..5 = ChannelRole wireId)
  *   12..N  interleaved signed 16-bit little-endian PCM samples
  *
  * Incoming TV/PC UDP streams may either use BTR1 headers OR raw PCM16LE stereo bytes
  * (so standard ffmpeg output works without a custom wrapper).
  *
  * Discovery beacon (UDP broadcast/multicast on DISCOVERY_PORT):
- *   "BTRD|<hostName>|<streamPort>|<controlPort>|<inputLabel>"
+ *   "BTRD|<hostName>|<streamPort>|<controlPort>|<inputLabel>|<surroundMode>"
  *
  * Control message from receiver -> host (UDP on CONTROL_PORT):
- *   "BTRJ|<clientId>|<clientName>|<listenPort>|<joinedMulticast:0|1>|<multicastVerified:0|1>" (join / keepalive)
- *   "BTRL|<clientId>"                                                                         (leave)
+ *   "BTRJ|<clientId>|<clientName>|<listenPort>|<joinedMulticast:0|1>|<multicastVerified:0|1>|<channelRole>" (join / keepalive)
+ *   "BTRL|<clientId>"                                                                                       (leave)
  */
 object AudioProtocol {
     const val SAMPLE_RATE = 48_000
@@ -41,6 +41,8 @@ object AudioProtocol {
     const val HEADER_SIZE = 12
     const val FLAG_MUTED = 1
     const val FLAG_MULTICAST = 2
+    const val FLAG_CHANNEL_SHIFT = 2
+    const val FLAG_CHANNEL_MASK = 0x3C // 4 bits (0..15) in bits 2..5
     val MAGIC_BYTES: ByteArray = byteArrayOf('B'.code.toByte(), 'T'.code.toByte(), 'R'.code.toByte(), '1'.code.toByte())
 
     // 256 stereo frames = 1024 bytes (~5.33 ms at 48 kHz) — fits comfortably inside Ethernet/Wi-Fi MTU (1500 B).
@@ -53,6 +55,7 @@ object AudioProtocol {
         val channels: Int,
         val isMuted: Boolean,
         val isMulticast: Boolean = false,
+        val channelRole: com.btrelay.app.model.ChannelRole = com.btrelay.app.model.ChannelRole.FULL_STEREO,
         val pcmBytes: ByteArray,
         val pcmLength: Int
     )
@@ -90,7 +93,8 @@ object AudioProtocol {
         outBuffer: ByteArray,
         sampleRate: Int = SAMPLE_RATE,
         channels: Int = CHANNELS,
-        isMulticast: Boolean = false
+        isMulticast: Boolean = false,
+        channelRole: com.btrelay.app.model.ChannelRole = com.btrelay.app.model.ChannelRole.FULL_STEREO
     ): Int {
         require(outBuffer.size >= HEADER_SIZE + length) { "Output buffer too small" }
         outBuffer[0] = MAGIC_BYTES[0]
@@ -107,7 +111,9 @@ object AudioProtocol {
         outBuffer[8] = ((scaledRate ushr 8) and 0xFF).toByte()
         outBuffer[9] = (scaledRate and 0xFF).toByte()
         outBuffer[10] = channels.coerceIn(1, 2).toByte()
-        val flags = (if (isMuted) FLAG_MUTED else 0) or (if (isMulticast) FLAG_MULTICAST else 0)
+        val flags = (if (isMuted) FLAG_MUTED else 0) or
+            (if (isMulticast) FLAG_MULTICAST else 0) or
+            ((channelRole.wireId shl FLAG_CHANNEL_SHIFT) and FLAG_CHANNEL_MASK)
         outBuffer[11] = flags.toByte()
 
         System.arraycopy(pcm, offset, outBuffer, HEADER_SIZE, length)
@@ -133,6 +139,7 @@ object AudioProtocol {
             val sampleRate = (bb.short.toInt() and 0xFFFF) * 10
             val channels = bb.get().toInt() and 0xFF
             val flags = bb.get().toInt() and 0xFF
+            val channelRole = com.btrelay.app.model.ChannelRole.fromWireId((flags and FLAG_CHANNEL_MASK) ushr FLAG_CHANNEL_SHIFT)
             val payload = ByteArray(alignedPayload)
             System.arraycopy(data, HEADER_SIZE, payload, 0, alignedPayload)
             DecodedAudioPacket(
@@ -141,6 +148,7 @@ object AudioProtocol {
                 channels = if (channels in 1..2) channels else CHANNELS,
                 isMuted = (flags and FLAG_MUTED) != 0,
                 isMulticast = (flags and FLAG_MULTICAST) != 0,
+                channelRole = channelRole,
                 pcmBytes = payload,
                 pcmLength = alignedPayload
             )
@@ -165,11 +173,12 @@ object AudioProtocol {
         hostName: String,
         streamPort: Int,
         controlPort: Int,
-        inputLabel: String
+        inputLabel: String,
+        surroundMode: com.btrelay.app.model.SurroundMode = com.btrelay.app.model.SurroundMode.STEREO
     ): ByteArray {
         val safeHost = hostName.replace("|", " ").take(32)
         val safeInput = inputLabel.replace("|", " ").take(24)
-        return "BTRD|$safeHost|$streamPort|$controlPort|$safeInput"
+        return "BTRD|$safeHost|$streamPort|$controlPort|$safeInput|${surroundMode.code}"
             .toByteArray(StandardCharsets.UTF_8)
     }
 
@@ -177,7 +186,8 @@ object AudioProtocol {
         val hostName: String,
         val streamPort: Int,
         val controlPort: Int,
-        val inputLabel: String
+        val inputLabel: String,
+        val surroundMode: com.btrelay.app.model.SurroundMode = com.btrelay.app.model.SurroundMode.STEREO
     )
 
     fun parseDiscoveryBeacon(data: ByteArray, length: Int): ParsedBeacon? {
@@ -186,11 +196,13 @@ object AudioProtocol {
         if (parts.size < 5 || parts[0] != "BTRD") return null
         val streamPort = parts[2].toIntOrNull()?.takeIf { it in 1024..65535 } ?: return null
         val controlPort = parts[3].toIntOrNull()?.takeIf { it in 1024..65535 } ?: return null
+        val surroundMode = com.btrelay.app.model.SurroundMode.fromCode(parts.getOrNull(5))
         return ParsedBeacon(
             hostName = parts[1].ifBlank { "BtRelay Host" },
             streamPort = streamPort,
             controlPort = controlPort,
-            inputLabel = parts[4].ifBlank { "Audio" }
+            inputLabel = parts[4].ifBlank { "Audio" },
+            surroundMode = surroundMode
         )
     }
 
@@ -199,13 +211,15 @@ object AudioProtocol {
         clientName: String,
         listenPort: Int,
         joinedMulticast: Boolean = false,
-        multicastVerified: Boolean = false
+        multicastVerified: Boolean = false,
+        requestedChannel: com.btrelay.app.model.ChannelRole = com.btrelay.app.model.ChannelRole.FULL_STEREO
     ): ByteArray {
         val safeId = clientId.replace("|", "").take(24)
         val safeName = clientName.replace("|", " ").take(28)
         val mcastFlag = if (joinedMulticast) 1 else 0
         val verifiedFlag = if (multicastVerified) 1 else 0
-        return "BTRJ|$safeId|$safeName|$listenPort|$mcastFlag|$verifiedFlag".toByteArray(StandardCharsets.UTF_8)
+        return "BTRJ|$safeId|$safeName|$listenPort|$mcastFlag|$verifiedFlag|${requestedChannel.code}"
+            .toByteArray(StandardCharsets.UTF_8)
     }
 
     data class ParsedJoin(
@@ -213,7 +227,8 @@ object AudioProtocol {
         val clientName: String,
         val listenPort: Int,
         val joinedMulticast: Boolean,
-        val multicastVerified: Boolean = false
+        val multicastVerified: Boolean = false,
+        val requestedChannel: com.btrelay.app.model.ChannelRole = com.btrelay.app.model.ChannelRole.FULL_STEREO
     )
 
     fun parseJoinMessage(text: String): ParsedJoin? {
@@ -224,12 +239,14 @@ object AudioProtocol {
         val listenPort = parts[3].toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_STREAM_OUT_PORT
         val joinedMulticast = parts.getOrNull(4)?.trim() == "1"
         val multicastVerified = parts.getOrNull(5)?.trim() == "1"
+        val requestedChannel = com.btrelay.app.model.ChannelRole.fromCode(parts.getOrNull(6))
         return ParsedJoin(
             clientId = id,
             clientName = name,
             listenPort = listenPort,
             joinedMulticast = joinedMulticast,
-            multicastVerified = multicastVerified
+            multicastVerified = multicastVerified,
+            requestedChannel = requestedChannel
         )
     }
 

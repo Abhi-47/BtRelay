@@ -29,18 +29,26 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.btrelay.app.model.BtDeviceInfo
 import com.btrelay.app.model.BtProfileBadge
+import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.RelayUiState
 import com.btrelay.app.model.WifiReceiverClient
 import com.btrelay.app.ui.components.SectionHeader
@@ -68,6 +76,7 @@ fun DevicesScreen(
     onOpenAudioSharing: () -> Unit,
     onOpenDualAudio: () -> Unit,
     onToggleClientMute: (String, Boolean) -> Unit,
+    onSetClientChannel: (String, ChannelRole?) -> Unit,
     onKickClient: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -182,6 +191,7 @@ fun DevicesScreen(
                 WifiClientCard(
                     client = client,
                     onToggleMute = { onToggleClientMute(client.id, !client.muted) },
+                    onSetChannel = { role -> onSetClientChannel(client.id, role) },
                     onKick = { onKickClient(client.id) }
                 )
             }
@@ -229,34 +239,81 @@ fun DevicesScreen(
 private fun WifiClientCard(
     client: WifiReceiverClient,
     onToggleMute: () -> Unit,
+    onSetChannel: (ChannelRole?) -> Unit,
     onKick: () -> Unit
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         border = BorderStroke(1.dp, if (client.muted) BorderSubtle else AccentGreen.copy(alpha = 0.4f))
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = if (client.muted) TextMuted else AccentGreen)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(client.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                val transport = if (client.viaMulticast) "multicast" else "unicast"
-                Text("${client.address}:${client.port} • $transport • ${client.packetsSent} pkts", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = if (client.muted) TextMuted else AccentGreen)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(client.name, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                    val transport = if (client.viaMulticast) "multicast" else "unicast"
+                    val roleTag = if (client.hostOverridden) "${client.assignedChannel.shortLabel} (host)" else client.assignedChannel.shortLabel
+                    Text(
+                        "${client.address}:${client.port} • $transport • $roleTag • ${client.packetsSent} pkts",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                IconButton(onClick = onToggleMute) {
+                    Icon(
+                        imageVector = if (client.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = "Mute client",
+                        tint = if (client.muted) AccentAmber else AccentCyan
+                    )
+                }
+                IconButton(onClick = onKick) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = AccentRed)
+                }
             }
-            IconButton(onClick = onToggleMute) {
-                Icon(
-                    imageVector = if (client.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                    contentDescription = "Mute client",
-                    tint = if (client.muted) AccentAmber else AccentCyan
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (client.hostOverridden) {
+                        "Override active (receiver asked: ${client.requestedChannel.shortLabel})"
+                    } else {
+                        "Speaker Role (requested: ${client.requestedChannel.shortLabel})"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted
                 )
-            }
-            IconButton(onClick = onKick) {
-                Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = AccentRed)
+                androidx.compose.foundation.layout.Box {
+                    TextButton(onClick = { menuExpanded = true }) {
+                        Text("Role: ${client.assignedChannel.shortLabel} ▾", color = AccentCyan, fontWeight = FontWeight.SemiBold)
+                    }
+                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Auto (Receiver's Choice: ${client.requestedChannel.shortLabel})") },
+                            onClick = {
+                                menuExpanded = false
+                                onSetChannel(null)
+                            }
+                        )
+                        ChannelRole.entries.forEach { role ->
+                            DropdownMenuItem(
+                                text = { Text("${role.shortLabel} — ${role.label}") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetChannel(role)
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

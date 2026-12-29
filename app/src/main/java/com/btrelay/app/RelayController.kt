@@ -11,10 +11,12 @@ import com.btrelay.app.audio.AudioRelayEngine
 import com.btrelay.app.audio.NetworkUtils
 import com.btrelay.app.audio.WifiAudioReceiver
 import com.btrelay.app.bt.BluetoothHub
+import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
 import com.btrelay.app.model.RelayMode
 import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.service.RelayForegroundService
 import com.btrelay.app.system.RootShell
 import com.btrelay.app.system.SystemCapabilityInspector
@@ -91,7 +93,15 @@ class RelayController(private val app: Application) {
     private val wifiReceiver = WifiAudioReceiver(
         context = app,
         onHostsChanged = { hosts ->
-            _state.update { it.copy(discoveredHosts = hosts) }
+            _state.update { current ->
+                val connectedMode = current.receiverConnectedHost?.let { ip ->
+                    hosts.firstOrNull { it.address == ip }?.surroundMode
+                }
+                current.copy(
+                    discoveredHosts = hosts,
+                    receiverHostSurroundMode = connectedMode ?: current.receiverHostSurroundMode
+                )
+            }
         },
         onStats = { stats ->
             _state.update { current ->
@@ -193,6 +203,29 @@ class RelayController(private val app: Application) {
         _state.update { it.copy(multicastEnabled = enabled) }
     }
 
+    fun selectSurroundMode(mode: SurroundMode) {
+        relayEngine.updateSurroundMode(mode)
+        _state.update { current ->
+            val resolvedLocal = current.hostLocalChannel.resolveFor(mode)
+            relayEngine.updateLocalChannelRole(resolvedLocal)
+            current.copy(surroundMode = mode, hostLocalChannel = resolvedLocal)
+        }
+    }
+
+    fun selectHostLocalChannel(role: ChannelRole) {
+        relayEngine.updateLocalChannelRole(role)
+        _state.update { it.copy(hostLocalChannel = role) }
+    }
+
+    fun selectReceiverChannelRole(role: ChannelRole) {
+        wifiReceiver.updateRequestedChannel(role)
+        _state.update { it.copy(receiverChannelRole = role) }
+    }
+
+    fun setClientChannelOverride(clientId: String, role: ChannelRole?) {
+        relayEngine.setClientChannelOverride(clientId, role)
+    }
+
     fun setGain(gain: Float) {
         val clamped = gain.coerceIn(0f, 2.0f)
         relayEngine.gain = clamped
@@ -226,6 +259,8 @@ class RelayController(private val app: Application) {
         relayEngine.localOutputEnabled = current.localOutputEnabled
         relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
         relayEngine.multicastEnabled = current.multicastEnabled
+        relayEngine.updateSurroundMode(current.surroundMode)
+        relayEngine.updateLocalChannelRole(current.hostLocalChannel)
         relayEngine.gain = current.gainPercent
         relayEngine.isMuted = current.isMuted
 
@@ -303,6 +338,8 @@ class RelayController(private val app: Application) {
         relayEngine.localOutputEnabled = current.localOutputEnabled
         relayEngine.wifiBroadcastEnabled = current.wifiBroadcastEnabled
         relayEngine.multicastEnabled = current.multicastEnabled
+        relayEngine.updateSurroundMode(current.surroundMode)
+        relayEngine.updateLocalChannelRole(current.hostLocalChannel)
         relayEngine.gain = current.gainPercent
         relayEngine.isMuted = current.isMuted
 
@@ -325,8 +362,10 @@ class RelayController(private val app: Application) {
             return
         }
         relayEngine.stop()
+        wifiReceiver.requestedChannel = _state.value.receiverChannelRole
         wifiReceiver.gain = _state.value.gainPercent
         wifiReceiver.isMuted = _state.value.isMuted
+        val discoveredMode = _state.value.discoveredHosts.firstOrNull { it.address == trimmed }?.surroundMode
         wifiReceiver.connect(trimmed, targetPort, controlPort, _state.value.latencyPreset)
         _state.update {
             it.copy(
@@ -334,6 +373,7 @@ class RelayController(private val app: Application) {
                 receiverTargetIp = trimmed,
                 receiverTargetPort = targetPort,
                 receiverConnectedHost = trimmed,
+                receiverHostSurroundMode = discoveredMode,
                 lastError = null
             )
         }
@@ -357,7 +397,8 @@ class RelayController(private val app: Application) {
         _state.update {
             it.copy(
                 mode = RelayMode.IDLE,
-                receiverConnectedHost = null
+                receiverConnectedHost = null,
+                receiverHostSurroundMode = null
             )
         }
         if (!fromService) {

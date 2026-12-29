@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.ui.theme.AccentAmber
 import com.btrelay.app.ui.theme.AccentCyan
 import com.btrelay.app.ui.theme.AccentGreen
@@ -58,6 +59,66 @@ fun StereoLevelMeter(
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         MeterRow(label = "L", level = if (isMuted) 0f else left)
         MeterRow(label = "R", level = if (isMuted) 0f else right)
+    }
+}
+
+@Composable
+fun SurroundLevelMeter(
+    levels: List<Float>,
+    mode: SurroundMode,
+    isMuted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val labels = if (mode == SurroundMode.SURROUND_7_1) {
+        listOf("FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR")
+    } else {
+        listOf("FL", "FR", "C", "LFE", "SL", "SR")
+    }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        labels.forEachIndexed { idx, label ->
+            val raw = if (isMuted) 0f else levels.getOrElse(idx) { 0f }
+            val accent = when (label) {
+                "LFE" -> AccentAmber
+                "C" -> AccentCyan
+                else -> AccentGreen
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(28.dp)
+                )
+                Canvas(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(10.dp)
+                ) {
+                    val segments = 20
+                    val gap = 3.dp.toPx()
+                    val segWidth = (size.width - gap * (segments - 1)) / segments
+                    val activeCount = (raw.coerceIn(0f, 1f) * segments).toInt()
+                    for (i in 0 until segments) {
+                        val frac = i.toFloat() / segments
+                        val lit = when {
+                            frac > 0.85f -> AccentRed
+                            else -> accent
+                        }
+                        drawRoundRect(
+                            color = if (i < activeCount) lit else SurfaceElevated,
+                            topLeft = Offset(i * (segWidth + gap), 0f),
+                            size = Size(segWidth, size.height),
+                            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

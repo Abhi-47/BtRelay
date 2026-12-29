@@ -130,15 +130,15 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "BtRelay Projector Sender v1.0.9"
+            text = "BtRelay Projector Sender v1.1.0"
             setTextColor(Color.parseColor("#FFFFFF"))
             setTypeface(null, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
             setPadding(0, 0, 0, dp(4))
         })
 
         root.addView(TextView(this).apply {
-            text = "${Build.MANUFACTURER} ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+            text = "${Build.MANUFACTURER} ${Build.MODEL} • Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\nAuto-sends full stereo to Host (UDP :5004) for Virtual 5.1 / 7.1 splitting"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, 0, 0, dp(12))
@@ -195,9 +195,15 @@ class MainActivity : Activity() {
         batteryBtn.id = View.generateViewId()
         root.addView(batteryBtn, btnParams(12))
 
+        val savedIp = runCatching {
+            getSharedPreferences(SenderService.PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(SenderService.PREF_LAST_HOST_IP, "")
+                .orEmpty()
+        }.getOrDefault("")
         targetInput = EditText(this).apply {
             id = View.generateViewId()
-            hint = "Optional phone IP (blank = auto-discovery)"
+            hint = "Optional Host IP (blank = auto-detect Host on Wi-Fi)"
+            setText(savedIp)
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
             isSingleLine = true
@@ -423,7 +429,7 @@ class MainActivity : Activity() {
         statusView.text = if (snap.running) "LIVE: ${snap.status}" else snap.status
         statusView.setTextColor(Color.parseColor(if (snap.running) "#34D399" else "#38BDF8"))
         val ip = if (snap.localIp.contains(".")) snap.localIp else SenderService.getLocalIpv4()
-        metricsView.text = "IP: $ip  •  Receivers: ${snap.receivers}  •  ${snap.kbps} kbps  •  ${snap.packetsOut} tx\n${snap.targetInfo}"
+        metricsView.text = "Projector IP: $ip  •  Targets: ${snap.receivers}  •  ${snap.kbps} kbps  •  ${snap.packetsOut} tx\n${snap.targetInfo}"
 
         val isTone = snap.running && snap.status.contains("Test Tone")
         if (lastRenderedRunning != snap.running) {

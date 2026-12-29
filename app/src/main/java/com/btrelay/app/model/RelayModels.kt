@@ -54,6 +54,93 @@ enum class RelayMode {
     RECEIVER_LISTENING
 }
 
+enum class SurroundMode(
+    val code: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    STEREO(
+        code = "2.0",
+        label = "Stereo (2.0)",
+        shortLabel = "2.0",
+        description = "No surround splitting. Every device receives full stereo unless switched to 5.1 or 7.1."
+    ),
+    SURROUND_5_1(
+        code = "5.1",
+        label = "Virtual 5.1",
+        shortLabel = "5.1",
+        description = "Host splits full stereo into FL, FR, Center (dialogue), LFE (bass), SL, and SR."
+    ),
+    SURROUND_7_1(
+        code = "7.1",
+        label = "Virtual 7.1",
+        shortLabel = "7.1",
+        description = "Host splits full stereo into FL, FR, Center, LFE (bass), SL, SR, RL, and RR."
+    );
+
+    companion object {
+        fun fromCode(code: String?): SurroundMode {
+            val normalized = code?.trim()
+            return entries.firstOrNull { it.code.equals(normalized, ignoreCase = true) } ?: STEREO
+        }
+    }
+}
+
+enum class ChannelRole(
+    val code: String,
+    val wireId: Int,
+    val label: String,
+    val shortLabel: String,
+    val isPair: Boolean = false,
+    val requires7_1: Boolean = false
+) {
+    FULL_STEREO("ALL", 0, "Full Stereo (All)", "All", isPair = true),
+    FRONT_LEFT("FL", 1, "Front Left", "FL"),
+    FRONT_RIGHT("FR", 2, "Front Right", "FR"),
+    CENTER("C", 3, "Center (Dialogue)", "C"),
+    LFE("LFE", 4, "Subwoofer (LFE)", "LFE"),
+    SURROUND_LEFT("SL", 5, "Surround Left", "SL"),
+    SURROUND_RIGHT("SR", 6, "Surround Right", "SR"),
+    REAR_LEFT("RL", 7, "Rear Left (7.1)", "RL", requires7_1 = true),
+    REAR_RIGHT("RR", 8, "Rear Right (7.1)", "RR", requires7_1 = true),
+    FRONT_PAIR("FLR", 9, "Front Pair (FL+FR)", "FL+FR", isPair = true),
+    SURROUND_PAIR("SLR", 10, "Surround Pair (SL+SR)", "SL+SR", isPair = true),
+    REAR_PAIR("RLR", 11, "Rear Pair (RL+RR)", "RL+RR", isPair = true, requires7_1 = true);
+
+    /**
+     * Resolves this role against the host's active [SurroundMode] so receivers never get silent
+     * output when a host is in Stereo (2.0) or when a 7.1 role is picked on a 5.1 host.
+     */
+    fun resolveFor(mode: SurroundMode): ChannelRole = when (mode) {
+        SurroundMode.STEREO -> FULL_STEREO
+        SurroundMode.SURROUND_5_1 -> when (this) {
+            REAR_LEFT -> SURROUND_LEFT
+            REAR_RIGHT -> SURROUND_RIGHT
+            REAR_PAIR -> SURROUND_PAIR
+            else -> this
+        }
+        SurroundMode.SURROUND_7_1 -> this
+    }
+
+    companion object {
+        fun fromCode(code: String?): ChannelRole {
+            val normalized = code?.trim()
+            return entries.firstOrNull { it.code.equals(normalized, ignoreCase = true) } ?: FULL_STEREO
+        }
+
+        fun fromWireId(id: Int): ChannelRole {
+            return entries.firstOrNull { it.wireId == id } ?: FULL_STEREO
+        }
+
+        fun availableFor(mode: SurroundMode): List<ChannelRole> = when (mode) {
+            SurroundMode.STEREO -> listOf(FULL_STEREO)
+            SurroundMode.SURROUND_5_1 -> entries.filter { !it.requires7_1 }
+            SurroundMode.SURROUND_7_1 -> entries.toList()
+        }
+    }
+}
+
 enum class BtProfileBadge {
     CLASSIC_AUDIO,
     LE_AUDIO,
@@ -80,7 +167,10 @@ data class WifiReceiverClient(
     val lastSeenMs: Long,
     val packetsSent: Long = 0L,
     val muted: Boolean = false,
-    val viaMulticast: Boolean = false
+    val viaMulticast: Boolean = false,
+    val requestedChannel: ChannelRole = ChannelRole.FULL_STEREO,
+    val assignedChannel: ChannelRole = ChannelRole.FULL_STEREO,
+    val hostOverridden: Boolean = false
 )
 
 data class DiscoveredHost(
@@ -89,7 +179,8 @@ data class DiscoveredHost(
     val streamPort: Int,
     val controlPort: Int,
     val inputSource: String,
-    val lastSeenMs: Long
+    val lastSeenMs: Long,
+    val surroundMode: SurroundMode = SurroundMode.STEREO
 )
 
 data class AudioInputDeviceInfo(
@@ -130,13 +221,19 @@ data class AudioStats(
     val packetsOut: Long = 0L,
     val bitrateKbps: Int = 0,
     val activeInputLabel: String = "Idle",
-    val statusMessage: String = "Ready"
+    val statusMessage: String = "Ready",
+    val surroundLevels: List<Float> = emptyList(),
+    val activeChannelRole: ChannelRole = ChannelRole.FULL_STEREO
 )
 
 data class RelayUiState(
     val mode: RelayMode = RelayMode.IDLE,
     val selectedInput: InputSource = InputSource.WIFI_UDP,
     val latencyPreset: LatencyPreset = LatencyPreset.BALANCED,
+    val surroundMode: SurroundMode = SurroundMode.STEREO,
+    val hostLocalChannel: ChannelRole = ChannelRole.FULL_STEREO,
+    val receiverChannelRole: ChannelRole = ChannelRole.FULL_STEREO,
+    val receiverHostSurroundMode: SurroundMode? = null,
     val udpInputPort: Int = 5004,
     val localOutputEnabled: Boolean = true,
     val wifiBroadcastEnabled: Boolean = true,

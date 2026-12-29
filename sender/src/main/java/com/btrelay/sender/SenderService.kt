@@ -29,6 +29,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
@@ -41,11 +42,13 @@ import kotlin.math.sin
  * Ultra-lightweight headless Android TV / projector audio sender compatible with BtRelay.
  * Zero Compose/AndroidX/Bluetooth overhead to survive low-RAM projector firmware.
  *
- * Wire protocol (identical to BtRelay v1.0.6+):
- *  - Broadcasts BTRD beacons on UDP :5007 so BtRelay Receiver phones auto-discover this projector.
+ * Wire protocol:
+ *  - Auto-discovers a BtRelay Host phone via BTRD beacons on UDP :5007 (skips other "Projector" beacons)
+ *    and immediately pushes full stereo BTR1 audio directly to <HOST_IP>:5004 so the Host can split it
+ *    into Virtual 5.1 / 7.1 for all receiver devices.
+ *  - Broadcasts BTRD beacons on UDP :5007 so BtRelay Receiver phones can also join directly.
  *  - Accepts BTRJ / BTRL join/leave messages on UDP :5006.
  *  - Sends low-latency Unicast BTR1 48 kHz 16-bit stereo PCM to joined receivers on UDP :5005.
- *  - Optionally pushes directly to a manual target IP on UDP :5004 (or IP:port).
  */
 class SenderService : Service() {
 
@@ -53,7 +56,8 @@ class SenderService : Service() {
         val running: Boolean = false,
         val status: String = "Idle",
         val localIp: String = "-",
-        val targetInfo: String = "Auto-discovery (BtRelay Receivers)",
+        val targetInfo: String = "Auto-detecting BtRelay Host...",
+        val hostName: String? = null,
         val receivers: Int = 0,
         val kbps: Int = 0,
         val packetsOut: Long = 0L
@@ -75,6 +79,8 @@ class SenderService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "result_data"
         const val EXTRA_TARGET = "target_host"
+        const val PREFS_NAME = "btrelay_sender_prefs"
+        const val PREF_LAST_HOST_IP = "last_host_ip"
 
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
@@ -137,6 +143,18 @@ class SenderService : Service() {
             return map.values.toList()
         }
 
+        private fun isLocalIpv4(ip: String): Boolean {
+            return runCatching {
+                val nis = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                for (ni in nis) {
+                    for (addr in ni.inetAddresses) {
+                        if (addr is Inet4Address && addr.hostAddress == ip) return true
+                    }
+                }
+                false
+            }.getOrDefault(false)
+        }
+
         private fun parseTarget(raw: String): Pair<String, Int>? {
             val t = raw.trim()
             if (t.isEmpty()) return null
@@ -171,11 +189,16 @@ class SenderService : Service() {
 
     @Volatile private var txSocket: DatagramSocket? = null
     @Volatile private var controlSocket: DatagramSocket? = null
+    @Volatile private var hostDiscoverySocket: MulticastSocket? = null
     @Volatile private var directTarget: Pair<InetAddress, Int>? = null
+    @Volatile private var discoveredHostTarget: Pair<InetAddress, Int>? = null
+    @Volatile private var discoveredHostName: String? = null
+    @Volatile private var discoveredHostLastSeenMs: Long = 0L
     @Volatile private var statusText: String = "Idle"
 
     private var captureThread: Thread? = null
     private var controlThread: Thread? = null
+    private var hostDiscoveryThread: Thread? = null
     private var beaconThread: Thread? = null
     private var statsThread: Thread? = null
 
@@ -308,7 +331,14 @@ class SenderService : Service() {
                 runCatching { InetAddress.getByName(host) to port }.getOrNull()
             }
             if (parsedTarget != null && directTarget == null) {
-                statusText = "Invalid target IP '${parsedTarget.first}' — using auto-discovery"
+                statusText = "Invalid target IP '${parsedTarget.first}' — auto-detecting Host"
+            } else if (parsedTarget != null && directTarget != null) {
+                runCatching {
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(PREF_LAST_HOST_IP, parsedTarget.first)
+                        .apply()
+                }
             }
 
             txSocket = runCatching {
@@ -327,6 +357,7 @@ class SenderService : Service() {
             }
 
             startControlThread()
+            startHostDiscoveryThread()
             startBeaconThread()
             startStatsThread()
             if (testTone || projection == null) {
@@ -386,7 +417,8 @@ class SenderService : Service() {
             val sock = txSocket ?: break
             bytesWindow.addAndGet(PAYLOAD_BYTES.toLong())
 
-            directTarget?.let { (addr, port) ->
+            val primaryHost = directTarget ?: discoveredHostTarget
+            primaryHost?.let { (addr, port) ->
                 try {
                     txPkt.address = addr
                     txPkt.port = port
@@ -499,7 +531,8 @@ class SenderService : Service() {
                     val sock = txSocket ?: break
                     bytesWindow.addAndGet(aligned.toLong())
 
-                    directTarget?.let { (addr, port) ->
+                    val primaryHost = directTarget ?: discoveredHostTarget
+                    primaryHost?.let { (addr, port) ->
                         try {
                             txPkt.address = addr
                             txPkt.port = port
@@ -572,9 +605,44 @@ class SenderService : Service() {
         }, "BtRelaySenderCtrl").also { it.start() }
     }
 
+    private fun startHostDiscoveryThread() {
+        hostDiscoveryThread = Thread({
+            try {
+                val sock = MulticastSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(DEFAULT_DISCOVERY_PORT))
+                }
+                hostDiscoverySocket = sock
+                val buf = ByteArray(512)
+                val pkt = DatagramPacket(buf, buf.size)
+                while (running.get()) {
+                    pkt.length = buf.size
+                    sock.receive(pkt)
+                    val senderAddr = pkt.address ?: continue
+                    val ip = senderAddr.hostAddress ?: continue
+                    if (isLocalIpv4(ip)) continue
+                    val text = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8).trim()
+                    val parts = text.split("|")
+                    if (parts.size < 5 || parts[0] != "BTRD") continue
+                    val inputLabel = parts[4].trim()
+                    // Ignore other projector senders so projectors never loop audio to each other.
+                    if (inputLabel.equals("Projector", ignoreCase = true)) continue
+                    val hostName = parts[1].ifBlank { "BtRelay Host" }
+                    discoveredHostTarget = senderAddr to DEFAULT_HOST_IN_PORT
+                    discoveredHostName = hostName
+                    discoveredHostLastSeenMs = System.currentTimeMillis()
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { hostDiscoverySocket?.close() }
+                hostDiscoverySocket = null
+            }
+        }, "BtRelaySenderHostDisc").also { it.start() }
+    }
+
     private fun startBeaconThread() {
         val name = "${Build.MANUFACTURER} ${Build.MODEL}".trim().replace("|", " ").take(32).ifBlank { "Projector" }
-        val beacon = "BTRD|$name|$DEFAULT_STREAM_PORT|$DEFAULT_CONTROL_PORT|Projector"
+        val beacon = "BTRD|$name|$DEFAULT_STREAM_PORT|$DEFAULT_CONTROL_PORT|Projector|2.0"
             .toByteArray(StandardCharsets.UTF_8)
         beaconThread = Thread({
             while (running.get()) {
@@ -587,8 +655,13 @@ class SenderService : Service() {
                         }
                     }
                 }
-                val cutoff = System.currentTimeMillis() - 8_000L
+                val now = System.currentTimeMillis()
+                val cutoff = now - 8_000L
                 receivers.entries.removeIf { it.value.lastSeenMs < cutoff }
+                if (discoveredHostTarget != null && now - discoveredHostLastSeenMs > 10_000L) {
+                    discoveredHostTarget = null
+                    discoveredHostName = null
+                }
                 try { Thread.sleep(1500) } catch (_: InterruptedException) { break }
             }
         }, "BtRelaySenderBeacon").also { it.start() }
@@ -604,18 +677,22 @@ class SenderService : Service() {
                 lastTs = now
                 val kbps = ((bytesWindow.getAndSet(0L) * 8.0) / 1000.0 / dtSec).toInt()
                 val dt = directTarget
-                val targetDesc = if (dt != null) {
-                    "Direct ${dt.first.hostAddress}:${dt.second} + ${receivers.size} auto"
-                } else {
-                    "Auto-discovery (${receivers.size} joined)"
+                val autoHost = discoveredHostTarget
+                val autoName = discoveredHostName
+                val targetDesc = when {
+                    dt != null -> "Manual Host ${dt.first.hostAddress}:${dt.second} + ${receivers.size} direct Rx"
+                    autoHost != null -> "Auto Host ${autoName ?: ""} (${autoHost.first.hostAddress}:${autoHost.second}) + ${receivers.size} direct Rx".trim()
+                    else -> "Searching for BtRelay Host (UDP :5004) • ${receivers.size} direct Rx"
                 }
+                val totalTargets = receivers.size + if (dt != null || autoHost != null) 1 else 0
                 emit(
                     Snapshot(
                         running = true,
                         status = statusText,
                         localIp = getLocalIpv4(),
                         targetInfo = targetDesc,
-                        receivers = receivers.size + if (dt != null) 1 else 0,
+                        hostName = if (dt != null) dt.first.hostAddress else autoName,
+                        receivers = totalTargets,
                         kbps = kbps,
                         packetsOut = packetsOut.get()
                     )
@@ -628,18 +705,25 @@ class SenderService : Service() {
         running.set(false)
         captureThread?.interrupt()
         controlThread?.interrupt()
+        hostDiscoveryThread?.interrupt()
         beaconThread?.interrupt()
         statsThread?.interrupt()
         captureThread = null
         controlThread = null
+        hostDiscoveryThread = null
         beaconThread = null
         statsThread = null
 
         runCatching { txSocket?.close() }
         runCatching { controlSocket?.close() }
+        runCatching { hostDiscoverySocket?.close() }
         txSocket = null
         controlSocket = null
+        hostDiscoverySocket = null
         directTarget = null
+        discoveredHostTarget = null
+        discoveredHostName = null
+        discoveredHostLastSeenMs = 0L
 
         runCatching {
             audioRecord?.let { r ->

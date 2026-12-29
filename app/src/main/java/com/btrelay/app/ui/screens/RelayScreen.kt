@@ -46,15 +46,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
 import com.btrelay.app.model.RelayMode
 import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.ui.components.SectionHeader
 import com.btrelay.app.ui.components.SignalPipelineCard
+import com.btrelay.app.ui.components.StatusPill
 import com.btrelay.app.ui.components.StereoLevelMeter
+import com.btrelay.app.ui.components.SurroundLevelMeter
 import com.btrelay.app.ui.theme.AccentAmber
 import com.btrelay.app.ui.theme.AccentCyan
+import com.btrelay.app.ui.theme.AccentGreen
 import com.btrelay.app.ui.theme.AccentRed
 import com.btrelay.app.ui.theme.BorderSubtle
 import com.btrelay.app.ui.theme.SurfaceDark
@@ -67,6 +72,8 @@ fun RelayScreen(
     state: RelayUiState,
     onSelectInput: (InputSource) -> Unit,
     onSelectLatency: (LatencyPreset) -> Unit,
+    onSelectSurroundMode: (SurroundMode) -> Unit,
+    onSelectHostLocalChannel: (ChannelRole) -> Unit,
     onSelectAudioInput: (Int) -> Unit,
     onUdpPortChange: (String) -> Unit,
     onToggleLocalOutput: (Boolean) -> Unit,
@@ -339,9 +346,97 @@ fun RelayScreen(
             InputSource.TEST_TONE -> Unit
         }
 
+        // Surround splitter (5.1 / 7.1)
+        SectionHeader(
+            title = "2. Surround Splitter (5.1 / 7.1)",
+            subtitle = state.surroundMode.description
+        )
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            border = BorderStroke(
+                1.dp,
+                if (state.surroundMode != SurroundMode.STEREO) AccentGreen.copy(alpha = 0.45f) else BorderSubtle
+            )
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Channel Split Mode",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    StatusPill(
+                        label = state.surroundMode.shortLabel,
+                        color = if (state.surroundMode != SurroundMode.STEREO) AccentGreen else TextMuted
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SurroundMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.surroundMode == mode,
+                            onClick = { onSelectSurroundMode(mode) },
+                            label = { Text(mode.label, fontWeight = FontWeight.Medium) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentGreen.copy(alpha = 0.2f),
+                                selectedLabelColor = AccentGreen
+                            )
+                        )
+                    }
+                }
+                if (state.surroundMode != SurroundMode.STEREO) {
+                    SurroundLevelMeter(
+                        levels = if (isRelaying) state.stats.surroundLevels else emptyList(),
+                        mode = state.surroundMode,
+                        isMuted = state.isMuted
+                    )
+                    Text(
+                        text = "Host Phone Plays:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextPrimary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ChannelRole.availableFor(state.surroundMode).forEach { role ->
+                            FilterChip(
+                                selected = state.hostLocalChannel == role,
+                                onClick = { onSelectHostLocalChannel(role) },
+                                label = { Text(role.shortLabel) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentCyan.copy(alpha = 0.2f),
+                                    selectedLabelColor = AccentCyan
+                                )
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Projector sends full stereo over Wi-Fi; this Host splits it into virtual ${state.surroundMode.shortLabel}. " +
+                            "Each receiver picks its own speaker channel in the Receiver tab (or override in Devices).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+            }
+        }
+
         // Output routing switches
         SectionHeader(
-            title = "2. Output Routing (Multi-Device)",
+            title = "3. Output Routing (Multi-Device)",
             subtitle = "Stream simultaneously to local Bluetooth & unlimited Wi-Fi companion phones"
         )
         Card(

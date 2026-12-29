@@ -174,7 +174,7 @@ fun SystemScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.Security, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(18.dp))
                     Text(
-                        text = if (caps.hasRoot) "Root detected — run only if you understand your ROM's BT stack." else "No root detected — copy commands for ADB/Magisk/custom ROM.",
+                        text = if (caps.hasRoot) "Root detected — run only if you understand your ROM's BT stack." else "No root detected — copy commands for ADB/custom ROM.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted
                     )

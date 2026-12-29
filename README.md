@@ -1,67 +1,68 @@
-# BtRelay (Android TV Audio → Multi-Device Bluetooth Hub)
+# BtRelay — Wireless Multi-Device & Virtual 5.1 / 7.1 Surround Audio Hub
 
-**BtRelay** is a Kotlin + Jetpack Compose Android app that turns your phone into a live audio hub capable of receiving TV audio and streaming it to **multiple Bluetooth headphones/speakers simultaneously** — designed to work on both **standard unrooted phones** and **rooted / custom ROM devices**.
+**BtRelay** turns your Android phones, tablets, and Bluetooth speakers into a low-latency **wireless multi-device surround system** over Wi-Fi — with **no root or Magisk module required**.
 
-## Honest Bluetooth Reality & How BtRelay Solves Both Halves
+## What's New in v1.1.0
 
-Stock Android restricts two parts of the classic "TV Bluetooth → Phone → Multiple Bluetooth headphones" pipeline:
-1. **TV → Phone (`A2DP Sink`):** Disabled in most consumer ROMs and gated behind privileged APIs (`BLUETOOTH_PRIVILEGED`).
-2. **Phone → Multiple Classic `A2DP` devices:** Stock third-party apps can stream to only **1** Classic Bluetooth output device at a time.
+- **Virtual 5.1 & 7.1 Host-Side Surround Splitter:** Your projector or PC sends full 48 kHz stereo audio over Wi-Fi once. The **Host** phone splits it in real time into **FL, FR, C (dialogue), LFE (120 Hz bass), SL, SR** (5.1) or **+ RL, RR** (7.1) using zero-allocation Mid/Side + Butterworth crossover + Haas delay DSP.
+- **Per-Receiver Speaker Role Selection:** Every receiver phone picks the exact channel it wants (`All`, `FL`, `FR`, `C`, `LFE`, `SL`, `SR`, `RL`, `RR`, `FL+FR`, `SL+SR`, `RL+RR`) in the **Receiver** tab, with instant live switching and host-side override dropdowns in **Devices**.
+- **Projector Sender Auto-Connects to Host:** `BtRelay-ProjectorSender.apk` now auto-discovers your **BtRelay Host** phone on Wi-Fi (`BTRD` on UDP `:5007`) and streams full stereo directly to `<HOST_IP>:5004` — no typing IPs with a TV remote! (Manual IP entry is still supported and remembered.)
+- **Refreshed Surround UI:** Live 5.1 / 7.1 channel activity meters on the Host **Relay** tab, Host phone speaker role picker, Receiver active-channel badge & host-mode status, and per-client role selector menu in **Devices**.
+- **Magisk Module Removed:** Because audio is bridged cleanly over Wi-Fi instead of spoofing the phone as a Classic Bluetooth A2DP Sink, the Magisk module and zip artifacts have been removed completely.
 
-BtRelay handles this cleanly with **real working modes** for every device tier:
+> **Honest audio note:** Because Wi-Fi / projector capture delivers 2.0 stereo PCM, the 5.1 / 7.1 output is **virtual upmixed surround** (frequency/phase/delay steered) rather than discrete movie-track stems.
 
-| Stage | Unrooted / Stock Phone | Rooted / Custom ROM / LE Audio |
+## Included APKs (from GitHub Releases)
+
+| APK | Install On | Purpose |
 | :--- | :--- | :--- |
-| **TV → Phone Input** | **Wi-Fi UDP PCM** (port `5004`), **USB-C / Optical-to-USB / Aux Line-In**, or built-in **Test Tone** | Plus **Bluetooth A2DP Sink** (`bluetooth.profile.a2dp.sink.enabled=true` + `As TV Sink` button) |
-| **Phone → Multiple Outputs** | **Local BT output** + **Wi-Fi Multi-Receiver Broadcast** (install BtRelay on extra phones/tablets — switch to **Receiver** tab; each feeds its own paired BT headphones!) | Plus native **Auracast / LE Audio Sharing** shortcut & **Samsung Dual Audio** shortcut |
+| **`BtRelay.apk`** | Host phone + every Receiver phone/tablet | Full app with **Relay** (Host), **Devices**, **Receiver**, and **System** tabs |
+| **`BtRelay-ProjectorSender.apk`** | Android TV / smart projector (Android 10+) | Ultra-lightweight TV-remote-friendly sender that auto-streams full stereo to the Host (`:5004`) |
 
-## Tabs Overview
+## Quick Setup: Projector → Host → 5.1 / 7.1 Phones
 
-- **Relay:** Live stereo VU meter, pipeline diagram (`Source → Phone Hub → Outputs`), gain/mute controls, latency presets (`Ultra Low` / `Balanced` / `Stable`), input selector (`Wi-Fi`, `USB/Mic`, `BT Sink`, `Test`), and output switches (`Local BT`, `Wi-Fi Broadcast`, `LAN Multicast`).
-- **Devices:** Bluetooth scanner & paired device list (with `LE Audio`, `TV/Display`, `Headset`, `A2DP` badges), `Auracast / Share` & `Dual Audio` shortcuts, plus connected Wi-Fi receiver clients with per-client mute/kick controls.
-- **Receiver:** Turn any second Android phone into a wireless receiver node. Auto-discovers Host phones via UDP beacon on port `5007` (or connect by manual IP) and plays synchronized 48 kHz stereo PCM to its paired Bluetooth headphones.
-- **System:** Live capability inspector (`Root`, `BLUETOOTH_PRIVILEGED`, `LE Audio`, `Auracast`, `A2DP Sink`, system properties, local Wi-Fi IP), confirmation-gated root commands to toggle AOSP Bluetooth profile props, and copyable TV/PC sender commands.
+1. **Connect all devices to the same Wi-Fi network.**
+2. **Host phone (`BtRelay.apk` → Relay tab):**
+   - Select **Wi-Fi** input (`UDP :5004`).
+   - Under **Surround Splitter**, choose **Virtual 5.1** or **Virtual 7.1**.
+   - Optionally pick which channel the Host phone itself plays (e.g. **C** for center dialogue or **All**).
+   - Tap **Start Relaying Audio**.
+3. **Projector (`BtRelay-ProjectorSender.apk`):**
+   - Open the app — it auto-discovers the Host on Wi-Fi and pushes full stereo audio straight to `<HOST_IP>:5004`.
+   - Use **SEND TEST TONE (CHECK WIFI)** to verify Wi-Fi audio routing before capturing media.
+4. **Receiver phones (`BtRelay.apk` → Receiver tab):**
+   - Tap **Join** on your Host phone card.
+   - Pick each phone's **Speaker Channel Role** (`FL`, `FR`, `C`, `LFE`, `SL`, `SR`, `RL`, `RR`, pairs, or `All`).
+   - Each phone plays its chosen channel out to its speaker or paired Bluetooth headset simultaneously!
 
-## Build & Run (Android Studio)
+## App Tabs Overview
 
-1. Open `C:\Users\Ak\.gemini\antigravity\scratch\BtRelay` in **Android Studio** (Meerkat / Narwhal or newer with JDK 17/21).
-2. Let Gradle sync (configured for AGP `8.9.0`, Kotlin `2.1.0`, Compose BOM `2025.05.00`, Gradle `8.11.1`).
-   - *Note:* `gradle/wrapper/gradle-wrapper.properties` is included; Android Studio will download/bootstrap Gradle automatically on first sync. If building from CLI, run `gradle wrapper` once to generate `gradlew` / `gradlew.bat` and `gradle-wrapper.jar`.
-3. Run on a physical Android 8.0+ (`minSdk 26`, `targetSdk 35`) device.
-4. Grant Bluetooth, Microphone (for USB/Line-In capture), and Notification permissions when prompted.
-
-## Quick Test (No TV Needed Yet)
-
-1. Install **BtRelay** on **Phone A** (Host) and **Phone B** (Receiver) on the same Wi-Fi network.
-2. Pair Bluetooth headphones to **Phone A** and another pair to **Phone B**.
-3. On **Phone A → Relay**: select **Test** input and tap **Start Relaying Audio**.
-4. On **Phone B → Receiver**: tap **Join** on Phone A's discovered host card.
-5. Both Bluetooth headsets play the stereo chime simultaneously!
-
-## Stream Real TV / PC Audio over Wi-Fi
-
-Send 48 kHz 16-bit little-endian stereo PCM to `<PHONE_IP>:5004`:
-
-```bash
-# Quick test with included Python helper (generates a stereo chime or reads stdin PCM)
-python tools/tv_sender.py --host 192.168.1.42 --port 5004 --mode tone
-
-# Stream Windows system audio with ffmpeg
-ffmpeg -f dshow -i audio="Stereo Mix" -ar 48000 -ac 2 -f s16le udp://192.168.1.42:5004
-
-# Pipe ffmpeg into tools/tv_sender.py for framed BTR1 packets with sequence numbers
-ffmpeg -i http://tv-stream -ar 48000 -ac 2 -f s16le - | python tools/tv_sender.py --host 192.168.1.42 --port 5004 --mode stdin
-```
+- **Relay (Host):** Live stereo VU meter, **Virtual 5.1 / 7.1 Surround Splitter** with live channel activity bars & Host output role, latency presets (`Ultra Low` / `Balanced` / `Stable`), input selector (`Wi-Fi`, `Phone`, `USB/Mic`, `BT Sink`, `Test`), and output switches (`Local BT`, `Wi-Fi Broadcast`, optional `LAN Multicast`).
+- **Devices:** Connected Wi-Fi receivers with live transport (`unicast`/`multicast`), packet count, mute/kick buttons, and a **Role dropdown** to override any receiver's channel; plus Bluetooth scanner/badges.
+- **Receiver:** **Speaker Channel Role** picker showing the Host's active surround mode and confirmed playing channel, auto-discovered Host list, and manual IP entry.
+- **System:** Capability inspector, optional root BT diagnostic commands, and copyable `ffmpeg` / `tools/tv_sender.py` commands.
 
 ## Wire Protocol & Ports
 
 | Port | Purpose |
 | :--- | :--- |
-| `5004/UDP` | Incoming TV/PC audio (`BTR1` framed or raw PCM16LE 48 kHz stereo) |
-| `5005/UDP` | Outgoing audio broadcast to receivers (unicast + optional multicast `239.255.42.99`) |
-| `5006/UDP` | Receiver join/keepalive (`BTRJ`) & leave (`BTRL`) control channel |
-| `5007/UDP` | Host LAN discovery beacons (`BTRD`) |
+| `5004/UDP` | Incoming TV/Projector/PC audio (`BTR1` framed or raw PCM16LE 48 kHz stereo) |
+| `5005/UDP` | Outgoing audio to receivers (Unicast per-channel + optional Multicast `239.255.42.99`) |
+| `5006/UDP` | Receiver join/keepalive (`BTRJ` incl. requested channel) & leave (`BTRL`) control |
+| `5007/UDP` | Host & Projector discovery beacons (`BTRD` incl. active surround mode `2.0`/`5.1`/`7.1`) |
 
-## Root & Custom ROM Setup
+- **`BTR1` header byte 11 (`flags`):** bit `0` = muted, bit `1` = multicast, bits `2..5` = confirmed `ChannelRole` wire ID (`0..11`). Fully backward-compatible with older receivers.
 
-See [docs/ROOT_AND_CUSTOM_ROM.md](docs/ROOT_AND_CUSTOM_ROM.md) for AOSP `bluetooth.prop` flags and privileged installation (`privapp-permissions-btrelay.xml`).
+## Stream from PC / Linux (Optional)
+
+```bash
+# Quick test with included Python helper
+python tools/tv_sender.py --host <HOST_IP> --port 5004 --mode tone
+
+# Stream Windows system audio with ffmpeg
+ffmpeg -f dshow -i audio="Stereo Mix" -ar 48000 -ac 2 -f s16le udp://<HOST_IP>:5004
+```
+
+## Build
+
+GitHub Actions automatically runs unit tests (`:app:testDebugUnitTest`), builds both `:app:assembleDebug` (`BtRelay.apk`) and `:sender:assembleDebug` (`BtRelay-ProjectorSender.apk`), and publishes them on every `v*` tag release.

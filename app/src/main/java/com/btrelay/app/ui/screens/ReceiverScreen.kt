@@ -1,6 +1,7 @@
 package com.btrelay.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -32,9 +35,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.DiscoveredHost
 import com.btrelay.app.model.RelayMode
 import com.btrelay.app.model.RelayUiState
+import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.ui.components.SectionHeader
 import com.btrelay.app.ui.components.StatusPill
 import com.btrelay.app.ui.components.StereoLevelMeter
@@ -51,6 +56,7 @@ import com.btrelay.app.ui.theme.TextPrimary
 fun ReceiverScreen(
     state: RelayUiState,
     onTargetIpChange: (String) -> Unit,
+    onSelectChannelRole: (ChannelRole) -> Unit,
     onConnectHost: (String, Int, Int) -> Unit,
     onConnectManual: () -> Unit,
     onDisconnect: () -> Unit,
@@ -116,6 +122,70 @@ fun ReceiverScreen(
                         Text("Disconnect Receiver", fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+
+        SectionHeader(
+            title = "Speaker Channel Role",
+            subtitle = "Pick which 5.1 / 7.1 channel this device should play"
+        )
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            border = BorderStroke(
+                1.dp,
+                if (state.receiverChannelRole != ChannelRole.FULL_STEREO) AccentCyan.copy(alpha = 0.45f) else BorderSubtle
+            )
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val hostMode = state.receiverHostSurroundMode
+                val activeRole = if (isReceiving) state.stats.activeChannelRole else state.receiverChannelRole
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isReceiving) "Playing: ${activeRole.label}" else "Selected: ${state.receiverChannelRole.label}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    StatusPill(
+                        label = hostMode?.shortLabel?.let { "Host $it" } ?: activeRole.shortLabel,
+                        color = if (hostMode != null && hostMode != SurroundMode.STEREO) AccentGreen else AccentCyan
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ChannelRole.entries.forEach { role ->
+                        FilterChip(
+                            selected = state.receiverChannelRole == role,
+                            onClick = { onSelectChannelRole(role) },
+                            label = { Text(role.shortLabel, fontWeight = FontWeight.Medium) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
+                                selectedLabelColor = AccentCyan
+                            )
+                        )
+                    }
+                }
+                val note = when {
+                    isReceiving && hostMode == SurroundMode.STEREO && state.receiverChannelRole != ChannelRole.FULL_STEREO ->
+                        "Host is currently in Stereo (2.0). Switch the Host to Virtual 5.1 or 7.1 to split channels."
+                    isReceiving && hostMode == SurroundMode.SURROUND_5_1 && state.receiverChannelRole.requires7_1 ->
+                        "Host is in 5.1 mode — playing ${activeRole.label}. Switch Host to 7.1 for discrete rear channels."
+                    isReceiving && state.stats.activeChannelRole != state.receiverChannelRole && hostMode != SurroundMode.STEREO ->
+                        "Host assigned ${state.stats.activeChannelRole.label} to this device."
+                    else ->
+                        "Mono roles (FL, FR, C, LFE, SL, SR, RL, RR) play on both left/right speakers so any phone or Bluetooth speaker works as a surround node."
+                }
+                Text(text = note, style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
         }
 
@@ -199,7 +269,7 @@ private fun HostCard(
             Icon(Icons.Rounded.Wifi, contentDescription = null, tint = if (isConnected) AccentGreen else AccentCyan)
             Column(modifier = Modifier.weight(1f)) {
                 Text(host.hostName, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                Text("${host.address}:${host.streamPort} • ${host.inputSource}", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                Text("${host.address}:${host.streamPort} • ${host.inputSource} • ${host.surroundMode.shortLabel}", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             }
             Button(
                 onClick = onConnect,

@@ -19,16 +19,20 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.btrelay.app.model.AudioInputDeviceInfo
 import com.btrelay.app.model.AudioStats
+import com.btrelay.app.model.ChannelRole
 import com.btrelay.app.model.InputSource
 import com.btrelay.app.model.LatencyPreset
+import com.btrelay.app.model.SurroundMode
 import com.btrelay.app.model.WifiReceiverClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -60,9 +64,16 @@ class AudioRelayEngine(
         @Volatile var multicastVerified: Boolean,
         @Volatile var lastSeenMs: Long,
         @Volatile var muted: Boolean = false,
+        @Volatile var requestedChannel: ChannelRole = ChannelRole.FULL_STEREO,
+        @Volatile var hostOverrideChannel: ChannelRole? = null,
         val packetsSent: AtomicLong = AtomicLong(0L)
     ) {
-        fun toSnapshot(usingMulticast: Boolean): WifiReceiverClient = WifiReceiverClient(
+        fun effectiveChannel(mode: SurroundMode): ChannelRole {
+            val chosen = hostOverrideChannel ?: requestedChannel
+            return chosen.resolveFor(mode)
+        }
+
+        fun toSnapshot(usingMulticast: Boolean, mode: SurroundMode): WifiReceiverClient = WifiReceiverClient(
             id = id,
             name = name,
             address = address,
@@ -70,22 +81,29 @@ class AudioRelayEngine(
             lastSeenMs = lastSeenMs,
             packetsSent = packetsSent.get(),
             muted = muted,
-            viaMulticast = usingMulticast
+            viaMulticast = usingMulticast,
+            requestedChannel = requestedChannel,
+            assignedChannel = effectiveChannel(mode),
+            hostOverridden = hostOverrideChannel != null
         )
     }
 
     private val tag = "AudioRelayEngine"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val localPlayer = LocalOutputPlayer()
+    private val splitter = SurroundSplitter()
+    private val beaconWake = Channel<Unit>(Channel.CONFLATED)
     private val clients = ConcurrentHashMap<String, ClientEntry>()
     private val sequence = AtomicInteger(0)
     private val packetsIn = AtomicLong(0)
     private val packetsOut = AtomicLong(0)
     private val bytesInWindow = AtomicLong(0)
 
-    // Preallocated TX buffer & packet reused strictly inside the single audio capture coroutine
+    // Preallocated TX buffers & packet reused strictly inside the single audio capture coroutine
     // to eliminate per-receiver GC allocations when streaming to 2+ devices.
     private val txPacketBuf = ByteArray(AudioProtocol.HEADER_SIZE + AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+    private val rolePcmBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
+    private val localRolePcmBuf = ByteArray(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
     private val txDatagram = DatagramPacket(txPacketBuf, 0)
 
     private var captureJob: Job? = null
@@ -106,6 +124,8 @@ class AudioRelayEngine(
     @Volatile var localOutputEnabled: Boolean = true
     @Volatile var wifiBroadcastEnabled: Boolean = true
     @Volatile var multicastEnabled: Boolean = true
+    @Volatile var surroundMode: SurroundMode = SurroundMode.STEREO
+    @Volatile var localChannelRole: ChannelRole = ChannelRole.FULL_STEREO
     @Volatile var gain: Float = 1.0f
     @Volatile var isMuted: Boolean = false
     @Volatile private var latestLeftLevel: Float = 0f
@@ -244,7 +264,7 @@ class AudioRelayEngine(
                                 delay(1000)
                             }
                         } else {
-                            val msg = "BT A2DP Sink is disabled on this ROM. Flash the Magisk module / enable bluetooth.profile.a2dp.sink.enabled=true and toggle BT OFF/ON, or switch input to Wi-Fi / USB Audio."
+                            val msg = "BT A2DP Sink is disabled on this ROM. Enable bluetooth.profile.a2dp.sink.enabled=true on a custom ROM and toggle BT OFF/ON, or switch input to Wi-Fi / USB Audio."
                             statusMessage = msg
                             onError(msg)
                             while (isActive && isRunning) {
@@ -262,6 +282,27 @@ class AudioRelayEngine(
         multicastEnabled = enabled
         if (!enabled) {
             clients.values.forEach { it.multicastVerified = false }
+            emitClients()
+        }
+    }
+
+    fun updateSurroundMode(mode: SurroundMode) {
+        val changed = surroundMode != mode
+        surroundMode = mode
+        if (changed) {
+            splitter.reset()
+            beaconWake.trySend(Unit)
+            emitClients()
+        }
+    }
+
+    fun updateLocalChannelRole(role: ChannelRole) {
+        localChannelRole = role
+    }
+
+    fun setClientChannelOverride(clientId: String, role: ChannelRole?) {
+        clients[clientId]?.let { entry ->
+            entry.hostOverrideChannel = role
             emitClients()
         }
     }
@@ -324,6 +365,7 @@ class AudioRelayEngine(
         bypassLocalOutputForSource = false
 
         localPlayer.stop()
+        splitter.reset()
         latestLeftLevel = 0f
         latestRightLevel = 0f
         activeInputLabel = "Idle"
@@ -677,69 +719,120 @@ class AudioRelayEngine(
         latestLeftLevel = (latestLeftLevel * 0.65f + levels.left * 0.35f).coerceIn(0f, 1f)
         latestRightLevel = (latestRightLevel * 0.65f + levels.right * 0.35f).coerceIn(0f, 1f)
 
-        if (localOutputEnabled && !bypassLocalOutputForSource) {
-            localPlayer.write(pcm, 0, length, sampleRate)
-        }
-
-        if (!wifiBroadcastEnabled) return
-
+        val mode = surroundMode
+        val splitActive = mode != SurroundMode.STEREO
+        val playLocal = localOutputEnabled && !bypassLocalOutputForSource
         val tx = txSocket
         val mcastTx = multicastTxSocket
         val mcastGroup = multicastGroup
-        var offset = 0
+        val broadcast = wifiBroadcastEnabled
 
+        if (!playLocal && !broadcast && !splitActive) return
+
+        var offset = 0
         while (offset < length) {
             val chunkLen = (length - offset).coerceAtMost(AudioProtocol.PAYLOAD_BYTES_PER_PACKET)
             val alignedChunk = chunkLen - (chunkLen % 4)
             if (alignedChunk <= 0) break
+            val frameCount = alignedChunk / 4
 
-            val seq = sequence.incrementAndGet()
-            val encodedLen = AudioProtocol.encodeAudioPacket(
-                sequence = seq,
-                pcm = pcm,
-                offset = offset,
-                length = alignedChunk,
-                isMuted = isMuted,
-                outBuffer = txPacketBuf,
-                sampleRate = sampleRate,
-                isMulticast = true
-            )
-
-            // Send multicast when enabled, but ONLY skip unicast for clients that have actually
-            // confirmed receiving FLAG_MULTICAST packets (prevents silent drops on routers/APs
-            // that filter multicast or when IGMP snooping breaks).
-            val sentMulticast = if (multicastEnabled && mcastTx != null && mcastGroup != null) {
-                try {
-                    txDatagram.address = mcastGroup
-                    txDatagram.port = AudioProtocol.DEFAULT_STREAM_OUT_PORT
-                    txDatagram.length = encodedLen
-                    mcastTx.send(txDatagram)
-                    packetsOut.incrementAndGet()
-                    true
-                } catch (_: Exception) {
-                    false
-                }
-            } else {
-                false
+            if (splitActive) {
+                splitter.process(pcm, offset, alignedChunk, sampleRate, mode)
             }
 
-            if (tx != null && clients.isNotEmpty()) {
-                // Clear FLAG_MULTICAST so receivers accurately track whether multicast is arriving.
-                txPacketBuf[11] = (txPacketBuf[11].toInt() and AudioProtocol.FLAG_MULTICAST.inv()).toByte()
-                for (client in clients.values) {
-                    if (client.muted) continue
-                    if (sentMulticast && client.multicastVerified) {
-                        client.packetsSent.incrementAndGet()
-                        continue
-                    }
+            if (playLocal) {
+                val localRole = localChannelRole.resolveFor(mode)
+                if (!splitActive || localRole == ChannelRole.FULL_STEREO) {
+                    localPlayer.write(pcm, offset, alignedChunk, sampleRate)
+                } else {
+                    splitter.writeRoleToStereoPcm(localRole, mode, pcm, offset, localRolePcmBuf, frameCount)
+                    localPlayer.write(localRolePcmBuf, 0, alignedChunk, sampleRate)
+                }
+            }
+
+            if (broadcast) {
+                val seq = sequence.incrementAndGet()
+                val baseEncodedLen = AudioProtocol.encodeAudioPacket(
+                    sequence = seq,
+                    pcm = pcm,
+                    offset = offset,
+                    length = alignedChunk,
+                    isMuted = isMuted,
+                    outBuffer = txPacketBuf,
+                    sampleRate = sampleRate,
+                    isMulticast = true,
+                    channelRole = ChannelRole.FULL_STEREO
+                )
+
+                // Send multicast when enabled, carrying FULL_STEREO. Receivers requesting a discrete
+                // 5.1/7.1 channel always receive their exact channel over unicast below.
+                val sentMulticast = if (multicastEnabled && mcastTx != null && mcastGroup != null) {
                     try {
-                        txDatagram.address = client.inetAddress
-                        txDatagram.port = client.port
-                        txDatagram.length = encodedLen
-                        tx.send(txDatagram)
+                        txDatagram.address = mcastGroup
+                        txDatagram.port = AudioProtocol.DEFAULT_STREAM_OUT_PORT
+                        txDatagram.length = baseEncodedLen
+                        mcastTx.send(txDatagram)
                         packetsOut.incrementAndGet()
-                        client.packetsSent.incrementAndGet()
+                        true
                     } catch (_: Exception) {
+                        false
+                    }
+                } else {
+                    false
+                }
+
+                if (tx != null && clients.isNotEmpty()) {
+                    // Track last encoded role so consecutive clients wanting the same role reuse txPacketBuf.
+                    var encodedRole: ChannelRole = ChannelRole.FULL_STEREO
+                    var encodedLen = baseEncodedLen
+                    // Clear FLAG_MULTICAST so receivers accurately track whether multicast is arriving.
+                    txPacketBuf[11] = (txPacketBuf[11].toInt() and AudioProtocol.FLAG_MULTICAST.inv()).toByte()
+
+                    for (client in clients.values) {
+                        if (client.muted) continue
+                        val targetRole = client.effectiveChannel(mode)
+                        if (sentMulticast && client.multicastVerified && targetRole == ChannelRole.FULL_STEREO) {
+                            client.packetsSent.incrementAndGet()
+                            continue
+                        }
+                        if (targetRole != encodedRole) {
+                            if (targetRole == ChannelRole.FULL_STEREO || !splitActive) {
+                                encodedLen = AudioProtocol.encodeAudioPacket(
+                                    sequence = seq,
+                                    pcm = pcm,
+                                    offset = offset,
+                                    length = alignedChunk,
+                                    isMuted = isMuted,
+                                    outBuffer = txPacketBuf,
+                                    sampleRate = sampleRate,
+                                    isMulticast = false,
+                                    channelRole = ChannelRole.FULL_STEREO
+                                )
+                            } else {
+                                splitter.writeRoleToStereoPcm(targetRole, mode, pcm, offset, rolePcmBuf, frameCount)
+                                encodedLen = AudioProtocol.encodeAudioPacket(
+                                    sequence = seq,
+                                    pcm = rolePcmBuf,
+                                    offset = 0,
+                                    length = alignedChunk,
+                                    isMuted = isMuted,
+                                    outBuffer = txPacketBuf,
+                                    sampleRate = sampleRate,
+                                    isMulticast = false,
+                                    channelRole = targetRole
+                                )
+                            }
+                            encodedRole = targetRole
+                        }
+                        try {
+                            txDatagram.address = client.inetAddress
+                            txDatagram.port = client.port
+                            txDatagram.length = encodedLen
+                            tx.send(txDatagram)
+                            packetsOut.incrementAndGet()
+                            client.packetsSent.incrementAndGet()
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             }
@@ -770,6 +863,7 @@ class AudioRelayEngine(
                         existing.lastSeenMs = System.currentTimeMillis()
                         existing.joinedMulticast = parsed.joinedMulticast
                         existing.multicastVerified = parsed.multicastVerified && multicastEnabled
+                        existing.requestedChannel = parsed.requestedChannel
                     } else {
                         clients[parsed.clientId] = ClientEntry(
                             id = parsed.clientId,
@@ -780,7 +874,9 @@ class AudioRelayEngine(
                             joinedMulticast = parsed.joinedMulticast,
                             multicastVerified = parsed.multicastVerified && multicastEnabled,
                             lastSeenMs = System.currentTimeMillis(),
-                            muted = existing?.muted ?: false
+                            muted = existing?.muted ?: false,
+                            requestedChannel = parsed.requestedChannel,
+                            hostOverrideChannel = existing?.hostOverrideChannel
                         )
                     }
                     emitClients()
@@ -798,13 +894,14 @@ class AudioRelayEngine(
 
     private suspend fun runDiscoveryBeaconLoop(inputLabel: String) {
         val hostName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "BtRelay Host" }
-        val beaconBytes = AudioProtocol.buildDiscoveryBeacon(
-            hostName = hostName,
-            streamPort = AudioProtocol.DEFAULT_STREAM_OUT_PORT,
-            controlPort = AudioProtocol.DEFAULT_CONTROL_PORT,
-            inputLabel = inputLabel
-        )
         while (isRunning) {
+            val beaconBytes = AudioProtocol.buildDiscoveryBeacon(
+                hostName = hostName,
+                streamPort = AudioProtocol.DEFAULT_STREAM_OUT_PORT,
+                controlPort = AudioProtocol.DEFAULT_CONTROL_PORT,
+                inputLabel = inputLabel,
+                surroundMode = surroundMode
+            )
             if (wifiBroadcastEnabled) {
                 val bcastTargets = NetworkUtils.getBroadcastAddresses().ifEmpty {
                     listOfNotNull(broadcastAddress)
@@ -849,7 +946,9 @@ class AudioRelayEngine(
                 }
             }
             if (removed) emitClients()
-            delay(1500)
+            withTimeoutOrNull(1500L) {
+                beaconWake.receive()
+            }
         }
     }
 
@@ -865,6 +964,13 @@ class AudioRelayEngine(
             val kbps = ((bytes * 8.0) / 1000.0 / dtSec).toInt()
             latestLeftLevel *= 0.88f
             latestRightLevel *= 0.88f
+            val surroundLevels = if (surroundMode != SurroundMode.STEREO) {
+                val snap = splitter.getLevelsSnapshot()
+                val count = if (surroundMode == SurroundMode.SURROUND_7_1) 8 else 6
+                List(count) { i -> snap.getOrElse(i) { 0f } }
+            } else {
+                emptyList()
+            }
 
             onStats(
                 AudioStats(
@@ -874,7 +980,9 @@ class AudioRelayEngine(
                     packetsOut = packetsOut.get(),
                     bitrateKbps = kbps,
                     activeInputLabel = activeInputLabel,
-                    statusMessage = statusMessage
+                    statusMessage = statusMessage,
+                    surroundLevels = surroundLevels,
+                    activeChannelRole = localChannelRole.resolveFor(surroundMode)
                 )
             )
             // Update client packet counters once per second instead of 7x/sec to reduce UI churn.
@@ -893,9 +1001,16 @@ class AudioRelayEngine(
 
     private fun emitClients() {
         val mcastActive = multicastEnabled && multicastTxSocket != null && multicastGroup != null
+        val mode = surroundMode
         onClientsChanged(
             clients.values
-                .map { it.toSnapshot(usingMulticast = mcastActive && it.multicastVerified) }
+                .map {
+                    val effective = it.effectiveChannel(mode)
+                    it.toSnapshot(
+                        usingMulticast = mcastActive && it.multicastVerified && effective == ChannelRole.FULL_STEREO,
+                        mode = mode
+                    )
+                }
                 .sortedBy { it.name.lowercase() }
         )
     }

@@ -201,6 +201,8 @@ private fun BtRelayRoot(controller: RelayController) {
                 state = state,
                 onSelectInput = controller::selectInput,
                 onSelectLatency = controller::selectLatency,
+                onSelectSurroundMode = controller::selectSurroundMode,
+                onSelectHostLocalChannel = controller::selectHostLocalChannel,
                 onSelectAudioInput = controller::selectAudioInputDevice,
                 onUdpPortChange = controller::setUdpInputPort,
                 onToggleLocalOutput = controller::setLocalOutputEnabled,
@@ -226,12 +228,14 @@ private fun BtRelayRoot(controller: RelayController) {
                 onOpenAudioSharing = controller::openAudioSharingSettings,
                 onOpenDualAudio = controller::openDualAudioSettings,
                 onToggleClientMute = controller::setClientMuted,
+                onSetClientChannel = controller::setClientChannelOverride,
                 onKickClient = controller::kickClient,
                 modifier = contentModifier
             )
             2 -> ReceiverScreen(
                 state = state,
                 onTargetIpChange = controller::updateReceiverTargetIp,
+                onSelectChannelRole = controller::selectReceiverChannelRole,
                 onConnectHost = controller::connectAsReceiver,
                 onConnectManual = { controller.connectAsReceiver(state.receiverTargetIp) },
                 onDisconnect = { controller.stopAll() },

@@ -43,13 +43,15 @@ class AudioProtocolTest {
             outBuffer = out,
             sampleRate = 44_100,
             channels = 2,
-            isMulticast = true
+            isMulticast = true,
+            channelRole = com.btrelay.app.model.ChannelRole.CENTER
         )
         val dec44 = AudioProtocol.decodeAudioPacket(out, len44)
         assertNotNull(dec44)
         assertEquals(44_100, dec44!!.sampleRate)
         assertFalse(dec44.isMuted)
         assertTrue(dec44.isMulticast)
+        assertEquals(com.btrelay.app.model.ChannelRole.CENTER, dec44.channelRole)
     }
 
     @Test
@@ -70,7 +72,8 @@ class AudioProtocolTest {
             hostName = "Moto|Edge 50 Pro",
             streamPort = 5005,
             controlPort = 5006,
-            inputLabel = "BT|Sink"
+            inputLabel = "BT|Sink",
+            surroundMode = com.btrelay.app.model.SurroundMode.SURROUND_7_1
         )
         val parsed = AudioProtocol.parseDiscoveryBeacon(beacon, beacon.size)
         assertNotNull(parsed)
@@ -78,6 +81,12 @@ class AudioProtocolTest {
         assertEquals(5005, parsed.streamPort)
         assertEquals(5006, parsed.controlPort)
         assertEquals("BT Sink", parsed.inputLabel)
+        assertEquals(com.btrelay.app.model.SurroundMode.SURROUND_7_1, parsed.surroundMode)
+
+        val legacy5 = "BTRD|OldHost|5005|5006|Wi-Fi".toByteArray()
+        val parsedLegacy = AudioProtocol.parseDiscoveryBeacon(legacy5, legacy5.size)
+        assertNotNull(parsedLegacy)
+        assertEquals(com.btrelay.app.model.SurroundMode.STEREO, parsedLegacy!!.surroundMode)
 
         val bad = "BTRD|Host|99|5006|Test".toByteArray()
         assertNull(AudioProtocol.parseDiscoveryBeacon(bad, bad.size))
@@ -91,7 +100,8 @@ class AudioProtocolTest {
                 clientName = "Pixel",
                 listenPort = 5005,
                 joinedMulticast = true,
-                multicastVerified = true
+                multicastVerified = true,
+                requestedChannel = com.btrelay.app.model.ChannelRole.SURROUND_LEFT
             )
         )
         val parsed = AudioProtocol.parseJoinMessage(msg)
@@ -101,6 +111,11 @@ class AudioProtocolTest {
         assertEquals(5005, parsed.listenPort)
         assertTrue(parsed.joinedMulticast)
         assertTrue(parsed.multicastVerified)
+        assertEquals(com.btrelay.app.model.ChannelRole.SURROUND_LEFT, parsed.requestedChannel)
+
+        val legacy6 = AudioProtocol.parseJoinMessage("BTRJ|old6|Phone B|5005|1|1")
+        assertNotNull(legacy6)
+        assertEquals(com.btrelay.app.model.ChannelRole.FULL_STEREO, legacy6!!.requestedChannel)
 
         val legacy5 = AudioProtocol.parseJoinMessage("BTRJ|old5|Phone B|5005|1")
         assertNotNull(legacy5)

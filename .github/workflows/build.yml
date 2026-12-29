@@ -1,4 +1,4 @@
-name: Build BtRelay APK & Magisk Module
+name: Build BtRelay & Projector Sender APKs
 
 on:
   push:
@@ -38,54 +38,13 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk dist/BtRelay.apk
           cp sender/build/outputs/apk/debug/sender-debug.apk dist/BtRelay-ProjectorSender.apk
 
-      - name: Package Magisk Module (Props Only + Bundled priv-app)
-        run: |
-          python3 - <<'PY'
-          import os, zipfile
-
-          mod_dir = "magisk-module"
-
-          def build_zip(out_path, include_apk=False):
-              with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                  for root, _, files in os.walk(mod_dir):
-                      for fname in sorted(files):
-                          full = os.path.join(root, fname)
-                          rel = os.path.relpath(full, mod_dir).replace(os.sep, "/")
-                          raw = open(full, "rb").read()
-                          if fname.endswith((".sh", ".prop", ".xml", ".md")) or fname in ("update-binary", "updater-script"):
-                              raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-                          zi = zipfile.ZipInfo(rel)
-                          zi.create_system = 3
-                          is_exec = fname.endswith(".sh") or fname == "update-binary"
-                          zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
-                          zf.writestr(zi, raw, compress_type=zipfile.ZIP_DEFLATED)
-                  if include_apk:
-                      for d in ("system/", "system/priv-app/", "system/priv-app/BtRelay/"):
-                          if d not in zf.namelist():
-                              di = zipfile.ZipInfo(d)
-                              di.create_system = 3
-                              di.external_attr = (0o040755 << 16) | 0x10
-                              zf.writestr(di, b"")
-                      apk_bytes = open("dist/BtRelay.apk", "rb").read()
-                      zi = zipfile.ZipInfo("system/priv-app/BtRelay/BtRelay.apk")
-                      zi.create_system = 3
-                      zi.external_attr = 0o100644 << 16
-                      zf.writestr(zi, apk_bytes, compress_type=zipfile.ZIP_DEFLATED)
-              print(f"Built {out_path} ({os.path.getsize(out_path)} bytes)")
-
-          build_zip("dist/BtRelay-Edge50Pro-Magisk.zip", include_apk=False)
-          build_zip("dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip", include_apk=True)
-          PY
-
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BtRelay-Android-And-Magisk
+          name: BtRelay-APKs
           path: |
             dist/BtRelay.apk
             dist/BtRelay-ProjectorSender.apk
-            dist/BtRelay-Edge50Pro-Magisk.zip
-            dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip
 
       - name: Create/Update GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -94,5 +53,3 @@ jobs:
           files: |
             dist/BtRelay.apk
             dist/BtRelay-ProjectorSender.apk
-            dist/BtRelay-Edge50Pro-Magisk.zip
-            dist/BtRelay-Edge50Pro-Magisk-WithAPK.zip
