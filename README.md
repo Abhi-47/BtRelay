@@ -2,11 +2,19 @@
 
 **BtRelay** turns your Android phones, tablets, and Bluetooth speakers into a low-latency **wireless multi-device surround system** over Wi-Fi — with **no root or Magisk module required**.
 
-## What's New in v1.3.0
+## What's New in v1.3.4
+
+- **Clean 48 kHz PCM Default (Fixes Static Noise on Direct Receivers):** `ShellCaptureMain` now defaults to uncompressed **48 kHz PCM** (never sending ADPCM to `directRx` or older phone apps), and `WifiAudioReceiver` now also includes `AdpcmCodec` decoding if ADPCM is ever explicitly enabled via `BTPC|ADPCM|1`.
+- **Lower Latency & Steady Bitrate (`v1.3.2`–`v1.3.3`):** Aligned `340`-frame packets end-to-end (`1400 B` < `1500` MTU — eliminates 2× packet splitting), zero-allocation UDP input loop on Host, `WIFI_MODE_FULL_LOW_LATENCY` lock on Host, tighter buffers (`28 ms` capture, `16 KB` UDP sockets, `40 ms` Balanced / `24 ms` Ultra Low), and **1-second EMA-smoothed bitrate** (`rx` shown when `packetsOut == 0`).
+- **Tip:** For lowest Wi-Fi jitter with zero added delay, run the projector and Host phone on **5 GHz** (e.g., `5180 MHz`, Wi-Fi 5).
+
+## Previously in v1.3.0
 
 - **Stereo + Sub (2.1) Mode:** Dedicated `2.1` mode (`FL`, `FR`, `120 Hz LFE`) alongside `2.0`, `5.1`, `7.1`, and `Subwoofer Only`.
 - **Host Remote Control of Projector (`UDP :5008`):** The Host **Relay** tab automatically shows a **Projector Connected** control card allowing you to switch between **Stream to Host** and **Use Projector Speaker** (releases `REMOTE_SUBMIX`), **Mute / Unmute** the projector stream, and sync **bitrate / sample rate** (`48 / 32 / 24 / 16 kHz`) directly from the Host phone.
-- **Always-On Projector Daemon (`ShellCaptureMain`):** Zero-root `uid=2000` (`com.android.shell`) `REMOTE_SUBMIX` capture daemon that waits for Wi-Fi on boot, remembers the last Host IP, auto-reconnects across hotspot restarts, and supports permanent boot auto-start on `Hi3751V350` projectors via `/data/local/nlsu/update_after_boot.sh` (no `/system` or `/vendor` edits).
+- **Always-On Projector Daemon (`ShellCaptureMain`):** Zero-root `uid=2000` (`com.android.shell`) `REMOTE_SUBMIX` capture daemon that waits for Wi-Fi on boot, remembers the last Host IP, and auto-reconnects across hotspot restarts. For **boot-safe auto-start** on `Hi3751V350` projectors, use `GenProjector-Launcher`'s `BOOT_COMPLETED` + localhost ADB (`127.0.0.1:5555`) launcher hook (do **not** use `/data/local/nlsu/update_after_boot.sh` or disable `com.newlink.nlprovision`).
+
+See [PROJECT_MEMORY.md](PROJECT_MEMORY.md) for full hardware context, boot-safety rules, and protocol notes.
 
 ## Previously in v1.2.0
 
