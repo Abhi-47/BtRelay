@@ -33,7 +33,7 @@ class WifiAudioReceiver(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val localPlayer = LocalOutputPlayer()
-    private val clientId = UUID.randomUUID().toString().take(12)
+    @Volatile private var clientId = UUID.randomUUID().toString().take(12)
     private val discovered = ConcurrentHashMap<String, DiscoveredHost>()
     private val dedup = AudioProtocol.SequenceDeduplicator(64)
     private val heartbeatWake = Channel<Unit>(Channel.CONFLATED)
@@ -205,6 +205,8 @@ class WifiAudioReceiver(
     fun disconnect() {
         val hostIp = connectedHostIp
         val ctrlPort = connectedControlPort
+        val leavingId = clientId
+        clientId = UUID.randomUUID().toString().take(12)
         isReceiving = false
         connectedHostIp = null
         joinedStreamMulticast = false
@@ -231,7 +233,7 @@ class WifiAudioReceiver(
             scope.launch {
                 try {
                     DatagramSocket().use { sock ->
-                        val leave = AudioProtocol.buildLeaveMessage(clientId)
+                        val leave = AudioProtocol.buildLeaveMessage(leavingId)
                         sock.send(DatagramPacket(leave, leave.size, InetAddress.getByName(hostIp), ctrlPort))
                     }
                 } catch (_: Exception) {

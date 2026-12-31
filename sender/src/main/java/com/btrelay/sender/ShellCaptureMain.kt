@@ -71,6 +71,9 @@ object ShellCaptureMain {
     private val bytesWindow = AtomicLong(0L)
     private val directReceivers = ConcurrentHashMap<String, DirectReceiver>()
 
+    private fun hasActiveTarget(): Boolean =
+        manualHost != null || autoHost != null || directReceivers.isNotEmpty()
+
     @Volatile private var manualHost: Pair<InetAddress, Int>? = null
     @Volatile private var autoHost: Pair<InetAddress, Int>? = null
     @Volatile private var autoHostName: String? = null
@@ -98,7 +101,7 @@ object ShellCaptureMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        println("[BtRelayShell] Starting v1.3.4 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
+        println("[BtRelayShell] Starting v1.3.5 on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, uid=${Process.myUid()})")
         writePid()
         val keepSpeaker = args.any { it == "--keep-speaker" }
         if (args.any { it == "--adpcm" }) useAdpcm = true
@@ -164,6 +167,17 @@ object ShellCaptureMain {
                 if (paused) {
                     activeModeLabel = "PAUSED (Projector Speaker)"
                     lastRms = 0f
+                    lastKbps = 0
+                    try { Thread.sleep(250) } catch (_: InterruptedException) { break }
+                    continue
+                }
+
+                // Release REMOTE_SUBMIX automatically when no Host/Receiver is connected so the
+                // projector's built-in speakers work normally until a device connects!
+                if (!hasActiveTarget()) {
+                    activeModeLabel = "STANDBY (Projector Speaker)"
+                    lastRms = 0f
+                    lastKbps = 0
                     try { Thread.sleep(250) } catch (_: InterruptedException) { break }
                     continue
                 }
@@ -177,6 +191,8 @@ object ShellCaptureMain {
                 }
 
                 val (record, policyObj, modeLabel) = capture
+                adpcmState[0] = 0
+                adpcmState[1] = 0
                 activeModeLabel = modeLabel
                 println("[BtRelayShell] LIVE capture started: $modeLabel")
                 writeStatus("LIVE: $modeLabel")
@@ -187,6 +203,9 @@ object ShellCaptureMain {
                     runCatching { record.stop() }
                     runCatching { record.release() }
                     unregisterAudioPolicy(audioManager, policyObj)
+                    if (!hasActiveTarget() && !paused) {
+                        println("[BtRelayShell] No active target -> released REMOTE_SUBMIX back to projector speaker")
+                    }
                 }
             }
         } finally {
@@ -340,7 +359,7 @@ object ShellCaptureMain {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         var consecutiveErrors = 0
 
-        while (running.get() && !paused) {
+        while (running.get() && !paused && hasActiveTarget()) {
             val read = record.read(pcmBuf, 0, pcmBuf.size)
             if (read > 0) {
                 consecutiveErrors = 0
@@ -393,7 +412,7 @@ object ShellCaptureMain {
                     wireLen
                 }
                 val pktLen = HEADER_SIZE + payloadLen
-                bytesWindow.addAndGet(payloadLen.toLong())
+                var sentAny = false
 
                 val host = manualHost ?: autoHost
                 if (host != null) {
@@ -403,6 +422,7 @@ object ShellCaptureMain {
                         txPkt.length = pktLen
                         sock.send(txPkt)
                         packetsOut.incrementAndGet()
+                        sentAny = true
                     } catch (_: Exception) {
                     }
                 }
@@ -413,8 +433,12 @@ object ShellCaptureMain {
                         txPkt.length = pktLen
                         sock.send(txPkt)
                         packetsOut.incrementAndGet()
+                        sentAny = true
                     } catch (_: Exception) {
                     }
+                }
+                if (sentAny) {
+                    bytesWindow.addAndGet(payloadLen.toLong())
                 }
             } else if (read == 0) {
                 try { Thread.sleep(5) } catch (_: InterruptedException) { break }
@@ -664,7 +688,8 @@ object ShellCaptureMain {
                     "host=searching"
                 }
                 val rateLabel = "${targetTxSampleRate / 1000}k${if (useAdpcm) " ADPCM" else " PCM"}"
-                val line = "LIVE [$activeModeLabel tx=$rateLabel] $targetDesc | directRx=${directReceivers.size} | kbps=$kbps | rms=${"%.3f".format(lastRms)} | tx=${packetsOut.get()}"
+                val statePrefix = if (!paused && hasActiveTarget()) "LIVE" else if (paused) "PAUSED" else "STANDBY"
+                val line = "$statePrefix [$activeModeLabel tx=$rateLabel] $targetDesc | directRx=${directReceivers.size} | kbps=$kbps | rms=${"%.3f".format(lastRms)} | tx=${packetsOut.get()}"
                 println("[BtRelayShell] $line")
                 writeStatus(line)
             }
